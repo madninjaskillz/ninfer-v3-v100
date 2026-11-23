@@ -4,6 +4,7 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <cstdlib>
 #include <chrono>
 #include <cstdio>
 #include <random>
@@ -168,7 +169,28 @@ OpenAIPromptCachePolicy parse_openai_prompt_cache_policy(const RequestJson& body
     return policy;
 }
 
+namespace {
+// NINFER_OPENAI_SHARED_PREFIX (ported from the gaps build):
+//   unset / "both": this tree's behaviour: Engine structural candidates stay enabled and the
+//                   default implicit candidate is placed at the request's latest boundary.
+//   "structural":   structural candidates only; the default implicit latest-boundary candidate is
+//                   dropped unless the request asks for it (prompt_cache_options), so the small
+//                   shared catalog is not filled with per-conversation prefixes.
+bool openai_shared_prefix_structural_only() {
+    static const bool structural = [] {
+        const char* value = std::getenv("NINFER_OPENAI_SHARED_PREFIX");
+        return value != nullptr && std::string_view(value) == "structural";
+    }();
+    return structural;
+}
+} // namespace
+
 void apply_openai_prompt_cache_policy(GenerationRequest& request, OpenAIPromptCachePolicy policy) {
+    const OpenAIPromptCacheAutomatic requested_automatic = policy.automatic;
+    if (openai_shared_prefix_structural_only() &&
+        policy.automatic == OpenAIPromptCacheAutomatic::Default) {
+        policy.automatic = OpenAIPromptCacheAutomatic::Disabled;
+    }
     std::vector<std::optional<CacheBoundary>*> explicit_boundaries;
     for (ToolDefinition& tool : request.tools) {
         if (tool.cache_boundary_after) {
@@ -242,7 +264,7 @@ void apply_openai_prompt_cache_policy(GenerationRequest& request, OpenAIPromptCa
     // recomputed their whole prompt. Explicit mode is the client taking every write decision, so
     // there the Engine adds none of its own.
     request.allow_engine_automatic_shared_prefixes =
-        policy.automatic != OpenAIPromptCacheAutomatic::Disabled;
+        requested_automatic != OpenAIPromptCacheAutomatic::Disabled;
 }
 
 namespace {

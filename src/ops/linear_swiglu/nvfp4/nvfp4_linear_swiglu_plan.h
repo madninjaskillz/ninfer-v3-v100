@@ -28,3 +28,7 @@ void nvfp4_linear_swiglu_dispatch(const Tensor& x, const Weight& weight, Tensor&
                                   cudaStream_t stream);
 
 } // namespace ninfer::ops::detail
+
+#ifdef NINFER_VOLTA_BUILD
+#include "ops/volta_dense.h"
+#endif

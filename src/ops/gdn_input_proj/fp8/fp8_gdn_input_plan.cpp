@@ -1,4 +1,6 @@
 #include "core/weight.h"
+#include "ops/volta_dense.h"
+#include <algorithm>
 #include "ops/gdn_input_proj/fp8/fp8_gdn_input_plan.h"
 
 #include "ops/linear/fp8/fp8_geometry.h"
@@ -25,7 +27,7 @@ Fp8GdnInputRoute resolve_route(LinearPolicy policy, std::int32_t tokens) {
 
 } // namespace
 
-std::size_t fp8_gdn_input_workspace_capacity_bytes(LinearPolicy policy, std::int32_t min_tokens,
+static std::size_t fp8_gdn_input_workspace_capacity_bytes_fork_route(LinearPolicy policy, std::int32_t min_tokens,
                                                    std::int32_t max_tokens) {
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument("fp8 gdn_input_proj workspace: invalid token interval");
@@ -39,6 +41,9 @@ std::size_t fp8_gdn_input_workspace_capacity_bytes(LinearPolicy policy, std::int
 
 void fp8_gdn_input_a16_dispatch(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                                 cudaStream_t stream) {
+#ifdef NINFER_VOLTA_BUILD
+    if (volta_fp8_gdn_input(x, weight, qkv, z, nullptr, stream)) { return; }
+#endif
     if (x.ne[1] == 1) {
         fp8_gdn_input_decode_launch(x, weight, qkv, z, stream);
     } else {
@@ -56,6 +61,9 @@ void fp8_gdn_input_a8_dispatch(const Tensor& x, const Weight& weight, Tensor& qk
 
 void fp8_gdn_input_dispatch(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                             LinearPolicy policy, WorkspaceArena* workspace, cudaStream_t stream) {
+#ifdef NINFER_VOLTA_BUILD
+    if (volta_fp8_gdn_input(x, weight, qkv, z, workspace, stream)) { return; }
+#endif
     if (resolve_route(policy, x.ne[1]) == Fp8GdnInputRoute::A16) {
         fp8_gdn_input_a16_dispatch(x, weight, qkv, z, stream);
         return;
@@ -64,6 +72,22 @@ void fp8_gdn_input_dispatch(const Tensor& x, const Weight& weight, Tensor& qkv, 
         throw std::invalid_argument("fp8 A8 gdn_input_proj requires caller workspace");
     }
     fp8_gdn_input_a8_dispatch(x, weight, qkv, z, *workspace, stream);
+}
+
+
+std::size_t fp8_gdn_input_workspace_capacity_bytes(LinearPolicy policy, std::int32_t min_tokens, std::int32_t max_tokens) {
+#ifdef NINFER_VOLTA_BUILD
+    // Volta: every NVFP4/FP8 dense weight is QPN-prepacked and served by ops/volta_dense; the
+    // fork's own A16 frontier may reject these widths, so its answer only adds to ours.
+    std::size_t fork_bytes = 0;
+    try {
+        fork_bytes = fp8_gdn_input_workspace_capacity_bytes_fork_route(policy, min_tokens, max_tokens);
+    } catch (const std::invalid_argument&) {
+    }
+    return std::max(fork_bytes, static_cast<std::size_t>(volta_fp8_gdn_input_workspace_bytes(max_tokens)));
+#else
+    return fp8_gdn_input_workspace_capacity_bytes_fork_route(policy, min_tokens, max_tokens);
+#endif
 }
 
 } // namespace ninfer::ops::detail

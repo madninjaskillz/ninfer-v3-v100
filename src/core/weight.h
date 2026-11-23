@@ -195,6 +195,10 @@ enum class QuantLayout : std::uint16_t {
     // A routed-expert bank [experts, hidden, intermediate] of one GGML expert record per expert:
     // gate, up and down rows, each part on a 256-byte boundary (storage-layouts.md Section 7).
     GgmlExpertRecord = 6,
+    // sm_70 only: an NVFP4 or FP8 row-scale payload permuted in place at load into the fragment
+    // order the Volta QPN kernels read (ops/linear/{nvfp4,fp8}/*_prepack_sm70). Same size, same
+    // scales; device-only, never stored in a `.ninfer`.
+    VoltaQpnPrepacked = 7,
 };
 
 // Rows per stored panel. Four 32-byte records is exactly one 128-byte line, which is all the

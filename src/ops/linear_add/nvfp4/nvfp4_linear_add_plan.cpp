@@ -1,4 +1,5 @@
 #include "core/weight.h"
+#include "ops/volta_dense.h"
 #include "ops/linear_add/nvfp4/nvfp4_linear_add_plan.h"
 
 #include "ops/linear/nvfp4/nvfp4_layout.h"
@@ -32,7 +33,7 @@ Nvfp4LinearAddRoute resolve_route(std::int32_t output_rows, std::int32_t input_r
 
 } // namespace
 
-std::size_t nvfp4_linear_add_workspace_capacity_bytes(std::int32_t output_rows,
+static std::size_t nvfp4_linear_add_workspace_capacity_bytes_fork_route(std::int32_t output_rows,
                                                       std::int32_t input_rows, LinearPolicy policy,
                                                       std::int32_t min_tokens,
                                                       std::int32_t max_tokens) {
@@ -48,6 +49,9 @@ std::size_t nvfp4_linear_add_workspace_capacity_bytes(std::int32_t output_rows,
 void nvfp4_linear_add_dispatch(const Tensor& x, const Weight& weight, Tensor& residual,
                                LinearPolicy policy, WorkspaceArena& workspace,
                                cudaStream_t stream) {
+#ifdef NINFER_VOLTA_BUILD
+    if (volta_linear_add(x, weight, residual, workspace, stream)) { return; }
+#endif
     if (resolve_route(weight.n, weight.k, policy, x.ne[1]) == Nvfp4LinearAddRoute::A16) {
         nvfp4_linear_add_a16_launch(x, weight, residual, stream);
         return;
@@ -55,6 +59,22 @@ void nvfp4_linear_add_dispatch(const Tensor& x, const Weight& weight, Tensor& re
     auto scope                     = workspace.scope();
     const Nvfp4A4Workspace scratch = allocate_nvfp4_a4_workspace(workspace, x.ne[1], weight.k);
     nvfp4_linear_add_a4_launch(x, weight, residual, scratch, stream);
+}
+
+
+std::size_t nvfp4_linear_add_workspace_capacity_bytes(std::int32_t output_rows, std::int32_t input_rows, LinearPolicy policy, std::int32_t min_tokens, std::int32_t max_tokens) {
+#ifdef NINFER_VOLTA_BUILD
+    // Volta: every NVFP4/FP8 dense weight is QPN-prepacked and served by ops/volta_dense; the
+    // fork's own A16 frontier may reject these widths, so its answer only adds to ours.
+    std::size_t fork_bytes = 0;
+    try {
+        fork_bytes = nvfp4_linear_add_workspace_capacity_bytes_fork_route(output_rows, input_rows, policy, min_tokens, max_tokens);
+    } catch (const std::invalid_argument&) {
+    }
+    return std::max(fork_bytes, static_cast<std::size_t>(volta_linear_add_workspace_bytes(QType::NVFP4, output_rows, input_rows, max_tokens)));
+#else
+    return nvfp4_linear_add_workspace_capacity_bytes_fork_route(output_rows, input_rows, policy, min_tokens, max_tokens);
+#endif
 }
 
 } // namespace ninfer::ops::detail

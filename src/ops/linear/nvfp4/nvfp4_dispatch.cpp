@@ -1,4 +1,6 @@
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
+#include "ops/volta_dense.h"
+#include <algorithm>
 #include "ops/linear/nvfp4/nvfp4_shapes.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 #include <array>
@@ -18,7 +20,7 @@ const Nvfp4LinearShape& resolve_shape(std::int32_t n, std::int32_t k, LinearPoli
 }
 } // namespace
 
-std::size_t nvfp4_linear_workspace_capacity_bytes(std::int32_t n, std::int32_t k,
+static std::size_t nvfp4_linear_workspace_capacity_bytes_fork_route(std::int32_t n, std::int32_t k,
                                                   LinearPolicy policy, std::int32_t min_tokens,
                                                   std::int32_t max_tokens) {
     if (min_tokens <= 0 || max_tokens < min_tokens)
@@ -31,6 +33,9 @@ std::size_t nvfp4_linear_workspace_capacity_bytes(std::int32_t n, std::int32_t k
 
 void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
                     WorkspaceArena* workspace, cudaStream_t stream) {
+#ifdef NINFER_VOLTA_BUILD
+    if (volta_linear(x, weight, out, workspace, stream)) { return; }
+#endif
     validate_nvfp4_weight(weight, "nvfp4 linear");
     if (x.ne[1] <= 0) throw std::invalid_argument("nvfp4 linear: T must be positive");
     const auto& shape = resolve_shape(weight.n, weight.k, policy);
@@ -42,4 +47,20 @@ void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPo
     const auto scratch = allocate_nvfp4_a4_workspace(*workspace, x.ne[1], weight.k);
     shape.a4(x, weight, out, scratch, stream);
 }
+
+std::size_t nvfp4_linear_workspace_capacity_bytes(std::int32_t n, std::int32_t k, LinearPolicy policy, std::int32_t min_tokens, std::int32_t max_tokens) {
+#ifdef NINFER_VOLTA_BUILD
+    // Volta: every NVFP4/FP8 dense weight is QPN-prepacked and served by ops/volta_dense; the
+    // fork's own A16 frontier may reject these widths, so its answer only adds to ours.
+    std::size_t fork_bytes = 0;
+    try {
+        fork_bytes = nvfp4_linear_workspace_capacity_bytes_fork_route(n, k, policy, min_tokens, max_tokens);
+    } catch (const std::invalid_argument&) {
+    }
+    return std::max(fork_bytes, static_cast<std::size_t>(volta_linear_workspace_bytes(QType::NVFP4, n, k, max_tokens)));
+#else
+    return nvfp4_linear_workspace_capacity_bytes_fork_route(n, k, policy, min_tokens, max_tokens);
+#endif
+}
+
 } // namespace ninfer::ops::detail

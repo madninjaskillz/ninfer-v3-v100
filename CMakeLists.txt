@@ -40,6 +40,8 @@ endif()
 # constants (ops/common/smem_limit.h) key on this definition.
 if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
   add_compile_definitions(NINFER_SM70=1)
+  # The dense NVFP4/FP8 Volta routes ported from the ninfer-v3-v100 tree key on this name.
+  add_compile_definitions(NINFER_VOLTA_BUILD=1)
 endif()
 
 # --- Global settings ---------------------------------------------------------

@@ -1,4 +1,5 @@
 #include "core/weight.h"
+#include "ops/volta_dense.h"
 #include "ops/attn_input_proj/fp8/fp8_attn_input_plan.h"
 
 #include "ops/linear/fp8/fp8_geometry.h"
@@ -36,7 +37,7 @@ void launch_a16(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate, 
 
 } // namespace
 
-std::size_t fp8_attn_input_workspace_capacity_bytes(LinearPolicy policy, std::int32_t min_tokens,
+static std::size_t fp8_attn_input_workspace_capacity_bytes_fork_route(LinearPolicy policy, std::int32_t min_tokens,
                                                     std::int32_t max_tokens) {
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument("fp8 attn_input_proj workspace: invalid token interval");
@@ -51,6 +52,9 @@ std::size_t fp8_attn_input_workspace_capacity_bytes(LinearPolicy policy, std::in
 void fp8_attn_input_dispatch(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
                              Tensor& k, Tensor& v, LinearPolicy policy, WorkspaceArena* workspace,
                              cudaStream_t stream) {
+#ifdef NINFER_VOLTA_BUILD
+    if (volta_fp8_attn_input(x, weight, q, gate, k, v, workspace, stream)) { return; }
+#endif
     if (resolve_route(policy, x.ne[1]) == Fp8AttnInputRoute::A16) {
         launch_a16(x, weight, q, gate, k, v, stream);
         return;
@@ -62,6 +66,22 @@ void fp8_attn_input_dispatch(const Tensor& x, const Weight& weight, Tensor& q, T
     const Fp8A8Workspace scratch = allocate_fp8_a8_workspace(
         *workspace, x.ne[1], weight.k, fp8_attn_input_partial_capacity_bytes(x.ne[1]));
     fp8_attn_input_a8_launch(x, weight, q, gate, k, v, scratch, stream);
+}
+
+
+std::size_t fp8_attn_input_workspace_capacity_bytes(LinearPolicy policy, std::int32_t min_tokens, std::int32_t max_tokens) {
+#ifdef NINFER_VOLTA_BUILD
+    // Volta: every NVFP4/FP8 dense weight is QPN-prepacked and served by ops/volta_dense; the
+    // fork's own A16 frontier may reject these widths, so its answer only adds to ours.
+    std::size_t fork_bytes = 0;
+    try {
+        fork_bytes = fp8_attn_input_workspace_capacity_bytes_fork_route(policy, min_tokens, max_tokens);
+    } catch (const std::invalid_argument&) {
+    }
+    return std::max(fork_bytes, static_cast<std::size_t>(volta_fp8_attn_input_workspace_bytes(max_tokens)));
+#else
+    return fp8_attn_input_workspace_capacity_bytes_fork_route(policy, min_tokens, max_tokens);
+#endif
 }
 
 } // namespace ninfer::ops::detail

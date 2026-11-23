@@ -36,6 +36,7 @@ if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
     PROPERTIES
       INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/third_party/llama_cpp_fattn"
       COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda;-diag-suppress=940>")
+  include("${CMAKE_CURRENT_LIST_DIR}/volta_dense_sources.cmake")
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/attention_key_mass/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/attn_input_proj/sources.cmake")

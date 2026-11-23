@@ -7,12 +7,64 @@
 #include "core/paged_kv_storage.h"
 #include "core/stage_plan.h"
 #include "models/qwen3_5/load/bindings.h"
+#ifdef NINFER_VOLTA_BUILD
+#include "core/weight_view.h"
+#include "ops/volta_dense.h"
+
+#include <cuda_runtime.h>
+
+#include <unordered_set>
+#endif
 
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
 
 namespace ninfer::models::qwen3_5 {
+
+void volta_prepack_weights(const std::vector<BoundWeight>& bound, bool reupload) {
+#ifdef NINFER_VOLTA_BUILD
+    std::unordered_set<const WeightParent*> seen;
+    for (const auto& weight : bound) {
+        // The embedding gather reads its FP8 table row-major; it keeps the artifact layout.
+        if (weight.name.find("token_embedding") != std::string::npos) { continue; }
+        for (const auto& part : weight.view.parts) {
+            const WeightParent* parent = part.parent;
+            if (parent == nullptr || !seen.insert(parent).second) { continue; }
+            const auto& g = parent->geometry;
+            if (g.shape.size() != 2) { continue; }
+            const bool fp8   = g.format == QType::FP8_E4M3FN_ROW_BF16;
+            const bool nvfp4 = g.format == QType::NVFP4;
+            if (!fp8 && !nvfp4) { continue; }
+            const QuantLayout raw = fp8 ? QuantLayout::RowScale : QuantLayout::BlockScaleK16M128x4;
+            if (reupload ? g.layout != QuantLayout::VoltaQpnPrepacked : g.layout != raw) { continue; }
+            if (g.shape[0] % 32 != 0 || g.shape[1] % (fp8 ? 128 : 16) != 0) { continue; }
+            cudaPointerAttributes attributes{};
+            if (cudaPointerGetAttributes(&attributes, parent->data) != cudaSuccess ||
+                attributes.type != cudaMemoryTypeDevice) {
+                (void)cudaGetLastError();
+                continue;
+            }
+            auto* mutable_parent            = const_cast<WeightParent*>(parent);
+            mutable_parent->geometry.layout = raw;
+            WeightView complete;
+            complete.shape = g.shape;
+            complete.parts = {WeightRegion{parent, 0, g.elements}};
+            // The permutation never reads the activation divisor; any positive value passes validation.
+            Weight native = native_weight(complete, 1.0F);
+            if (fp8) {
+                ops::detail::fp8_prepack_qpn_sm70(native, nullptr);
+            } else {
+                ops::detail::nvfp4_prepack_qpn_sm70(native, nullptr);
+            }
+            mutable_parent->geometry.layout = QuantLayout::VoltaQpnPrepacked;
+        }
+    }
+#else
+    (void)bound;
+    (void)reupload;
+#endif
+}
 
 struct LoadPlan::Impl {
     Config config;
@@ -278,6 +330,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                                          std::move(data->materialization), device, observer,
                                          std::move(pool), materialize);
     auto bound   = loading::resolve_weights(std::move(data->pending), backing);
+    volta_prepack_weights(bound, /*reupload=*/false);
     std::optional<VisionOverlayLayout> vision_overlay;
     if (data->options.overlay_vision()) {
         vision_overlay =

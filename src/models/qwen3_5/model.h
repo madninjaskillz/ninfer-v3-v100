@@ -14,6 +14,11 @@
 
 namespace ninfer::models::qwen3_5 {
 
+// sm_70: permutes the dense FP8 / NVFP4 parents the Volta QPN routes read (ops/volta_dense.h)
+// into QuantLayout::VoltaQpnPrepacked, in place on the device. `reupload` re-applies it to parents
+// already marked prepacked whose bytes were just uploaded again from the artifact. No-op elsewhere.
+void volta_prepack_weights(const std::vector<BoundWeight>& bound, bool reupload);
+
 struct InstanceInfo {
     std::string name;
     std::string metadata_json;
@@ -88,7 +93,9 @@ public:
         backing_.restore_device_backing(device);
     }
     artifact::MaterializationStats reload_device_weights(DeviceContext& device) {
-        return backing_.upload_device_objects_again(device);
+        auto stats = backing_.upload_device_objects_again(device);
+        volta_prepack_weights(bound_, /*reupload=*/true);
+        return stats;
     }
 
 private:

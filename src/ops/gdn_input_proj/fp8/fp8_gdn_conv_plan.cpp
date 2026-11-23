@@ -3,6 +3,7 @@
 
 #include "core/layout.h"
 #include "ops/gdn_input_proj/fp8/fp8_gdn_input_plan.h"
+#include "ops/volta_dense.h"
 #include "ops/gdn_input_proj/gdn_projected_conv.h"
 #include "ops/linear/fp8/fp8_a8_plan.h"
 #include "ops/linear/fp8/fp8_geometry.h"
@@ -43,6 +44,12 @@ void require_policy(LinearPolicy policy, const char* operation) {
 }
 
 Fp8GdnConvPlan b1_a16_plan(std::int32_t width) {
+#ifdef NINFER_VOLTA_BUILD
+    // QPN-prepacked weights have no fused conv kernel: always materialize the projection (as the
+    // ninfer-v3-v100 tree does on Volta).
+    (void)width;
+    return {Fp8GdnConvScheduleId::MaterializedA16};
+#endif
     const bool fused = width <= 3;
     return {fused ? Fp8GdnConvScheduleId::FusedA16 : Fp8GdnConvScheduleId::MaterializedA16};
 }
@@ -52,6 +59,11 @@ std::size_t snapshot_capacity(Fp8GdnConvPlan maximum_plan, std::int32_t material
     if (materialized_columns == 0) { return 0; }
     WorkspaceLayoutBuilder layout;
     (void)allocate_projected(layout, materialized_columns);
+#ifdef NINFER_VOLTA_BUILD
+    if (maximum_plan.schedule == Fp8GdnConvScheduleId::MaterializedA16) {
+        (void)layout.alloc_bytes(volta_fp8_gdn_input_workspace_bytes(maximum_columns), 256);
+    }
+#endif
     if (maximum_plan.schedule == Fp8GdnConvScheduleId::MaterializedA8) {
         (void)allocate_fp8_a8_workspace(layout, maximum_columns, Fp8N16384K5120::kInputRows,
                                         fp8_gdn_input_partial_capacity_bytes(maximum_columns));
@@ -60,6 +72,11 @@ std::size_t snapshot_capacity(Fp8GdnConvPlan maximum_plan, std::int32_t material
 }
 
 std::size_t record_capacity(Fp8GdnConvPlan plan, std::int32_t aggregate_columns) {
+#ifdef NINFER_VOLTA_BUILD
+    if (plan.schedule == Fp8GdnConvScheduleId::MaterializedA16) {
+        return volta_fp8_gdn_input_workspace_bytes(aggregate_columns);
+    }
+#endif
     if (plan.schedule != Fp8GdnConvScheduleId::MaterializedA8) { return 0; }
     return fp8_a8_workspace_capacity_bytes(aggregate_columns, Fp8N16384K5120::kInputRows,
                                            fp8_gdn_input_partial_capacity_bytes(aggregate_columns));
@@ -69,6 +86,9 @@ void launch_projection(const Tensor& x, const Weight& weight, Tensor& projected,
                        Fp8GdnConvScheduleId schedule, WorkspaceArena& workspace,
                        cudaStream_t stream) {
     if (schedule == Fp8GdnConvScheduleId::MaterializedA16) {
+#ifdef NINFER_VOLTA_BUILD
+        if (volta_fp8_gdn_input(x, weight, projected, z, &workspace, stream)) { return; }
+#endif
         fp8_gdn_input_a16_dispatch(x, weight, projected, z, stream);
         return;
     }
@@ -115,7 +135,11 @@ std::size_t fp8_gdn_snapshot_workspace_capacity_bytes(LinearPolicy policy, std::
     }
     (void)fp8_gdn_snapshot_resolve_plan(policy, min_width, batch_size);
     const Fp8GdnConvPlan maximum = fp8_gdn_snapshot_resolve_plan(policy, max_width, batch_size);
+#ifdef NINFER_VOLTA_BUILD
+    const std::int32_t largest_materialized_width = max_width;
+#else
     const std::int32_t largest_materialized_width = batch_size > 1 || max_width > 3 ? max_width : 0;
+#endif
     return snapshot_capacity(maximum, batch_size * largest_materialized_width,
                              batch_size * max_width);
 }

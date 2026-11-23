@@ -31,3 +31,7 @@ void fp8_linear_add_dispatch(const Tensor& x, const Weight& weight, Tensor& resi
                              LinearPolicy policy, WorkspaceArena& workspace, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail
+
+#ifdef NINFER_VOLTA_BUILD
+#include "ops/volta_dense.h"
+#endif

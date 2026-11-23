@@ -37,3 +37,7 @@ void fp8_attn_input_dispatch(const Tensor& x, const Weight& weight, Tensor& q, T
                              cudaStream_t stream);
 
 } // namespace ninfer::ops::detail
+
+#ifdef NINFER_VOLTA_BUILD
+#include "ops/volta_dense.h"
+#endif

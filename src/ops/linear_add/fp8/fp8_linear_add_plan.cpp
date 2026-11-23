@@ -1,4 +1,5 @@
 #include "core/weight.h"
+#include "ops/volta_dense.h"
 #include "ops/linear_add/fp8/fp8_linear_add_plan.h"
 
 #include "ops/linear/fp8/fp8_a8_plan.h"
@@ -38,7 +39,7 @@ void launch_a16(const Tensor& x, const Weight& weight, Tensor& residual, cudaStr
 
 } // namespace
 
-std::size_t fp8_linear_add_workspace_capacity_bytes(std::int32_t output_rows,
+static std::size_t fp8_linear_add_workspace_capacity_bytes_fork_route(std::int32_t output_rows,
                                                     std::int32_t input_rows, LinearPolicy policy,
                                                     std::int32_t min_tokens,
                                                     std::int32_t max_tokens) {
@@ -55,12 +56,31 @@ std::size_t fp8_linear_add_workspace_capacity_bytes(std::int32_t output_rows,
 
 void fp8_linear_add_dispatch(const Tensor& x, const Weight& weight, Tensor& residual,
                              LinearPolicy policy, WorkspaceArena& workspace, cudaStream_t stream) {
+#ifdef NINFER_VOLTA_BUILD
+    if (volta_linear_add(x, weight, residual, workspace, stream)) { return; }
+#endif
     const Fp8LinearAddRoute route = resolve_route(weight.n, weight.k, policy, x.ne[1]);
     if (route == Fp8LinearAddRoute::A16) {
         launch_a16(x, weight, residual, stream);
         return;
     }
     fp8_linear_add_a8_launch(x, weight, residual, workspace, stream);
+}
+
+
+std::size_t fp8_linear_add_workspace_capacity_bytes(std::int32_t output_rows, std::int32_t input_rows, LinearPolicy policy, std::int32_t min_tokens, std::int32_t max_tokens) {
+#ifdef NINFER_VOLTA_BUILD
+    // Volta: every NVFP4/FP8 dense weight is QPN-prepacked and served by ops/volta_dense; the
+    // fork's own A16 frontier may reject these widths, so its answer only adds to ours.
+    std::size_t fork_bytes = 0;
+    try {
+        fork_bytes = fp8_linear_add_workspace_capacity_bytes_fork_route(output_rows, input_rows, policy, min_tokens, max_tokens);
+    } catch (const std::invalid_argument&) {
+    }
+    return std::max(fork_bytes, static_cast<std::size_t>(volta_linear_add_workspace_bytes(QType::FP8_E4M3FN_ROW_BF16, output_rows, input_rows, max_tokens)));
+#else
+    return fp8_linear_add_workspace_capacity_bytes_fork_route(output_rows, input_rows, policy, min_tokens, max_tokens);
+#endif
 }
 
 } // namespace ninfer::ops::detail

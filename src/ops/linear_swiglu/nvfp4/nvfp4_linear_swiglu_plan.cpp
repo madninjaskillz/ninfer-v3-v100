@@ -1,4 +1,5 @@
 #include "core/weight.h"
+#include "ops/volta_dense.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.h"
 
 #include "core/layout.h"
@@ -57,7 +58,7 @@ std::size_t fused_workspace_bytes(std::int32_t tokens) {
 
 } // namespace
 
-std::size_t nvfp4_linear_swiglu_workspace_capacity_bytes(LinearPolicy policy,
+static std::size_t nvfp4_linear_swiglu_workspace_capacity_bytes_fork_route(LinearPolicy policy,
                                                          std::int32_t min_tokens,
                                                          std::int32_t max_tokens) {
     if (min_tokens <= 0 || max_tokens < min_tokens) {
@@ -75,6 +76,9 @@ std::size_t nvfp4_linear_swiglu_workspace_capacity_bytes(LinearPolicy policy,
 void nvfp4_linear_swiglu_dispatch(const Tensor& x, const Weight& weight, Tensor& out,
                                   LinearPolicy policy, WorkspaceArena& workspace,
                                   cudaStream_t stream) {
+#ifdef NINFER_VOLTA_BUILD
+    if (volta_linear_swiglu(x, weight, out, workspace, stream)) { return; }
+#endif
     switch (resolve_route(policy, x.ne[1])) {
     case Nvfp4LinearSwiGluRoute::DecodeFusedA16:
         nvfp4_linear_swiglu_decode_launch(x, weight, out, stream);
@@ -97,4 +101,20 @@ void nvfp4_linear_swiglu_dispatch(const Tensor& x, const Weight& weight, Tensor&
     }
     throw std::logic_error("unreachable NVFP4 SwiGLU route");
 }
+
+std::size_t nvfp4_linear_swiglu_workspace_capacity_bytes(LinearPolicy policy, std::int32_t min_tokens, std::int32_t max_tokens) {
+#ifdef NINFER_VOLTA_BUILD
+    // Volta: every NVFP4/FP8 dense weight is QPN-prepacked and served by ops/volta_dense; the
+    // fork's own A16 frontier may reject these widths, so its answer only adds to ours.
+    std::size_t fork_bytes = 0;
+    try {
+        fork_bytes = nvfp4_linear_swiglu_workspace_capacity_bytes_fork_route(policy, min_tokens, max_tokens);
+    } catch (const std::invalid_argument&) {
+    }
+    return std::max(fork_bytes, static_cast<std::size_t>(volta_linear_swiglu_workspace_bytes(QType::NVFP4, max_tokens)));
+#else
+    return nvfp4_linear_swiglu_workspace_capacity_bytes_fork_route(policy, min_tokens, max_tokens);
+#endif
+}
+
 } // namespace ninfer::ops::detail

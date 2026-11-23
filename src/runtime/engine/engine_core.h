@@ -24,6 +24,7 @@
 #include "runtime/engine/worker_recovery.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -1961,6 +1962,17 @@ private:
     }
 
     // `decode_ran` is whether this cycle ran a decode round: only then does the step owe it a share.
+    static std::uint32_t decode_rounds_per_prefill() {
+        static const std::uint32_t rounds = [] {
+            const char* value = std::getenv("NINFER_DECODE_ROUNDS_PER_PREFILL");
+            if (value == nullptr) { return 1U; }
+            const long parsed = std::strtol(value, nullptr, 10);
+            return parsed >= 1 && parsed <= 256 ? static_cast<std::uint32_t>(parsed) : 1U;
+        }();
+        return rounds;
+    }
+    std::uint32_t decode_rounds_since_prefill_ = 0;
+
     void run_prefill_step(std::uint32_t lane,
                           const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start,
                           bool decode_ran) {
@@ -5304,6 +5316,17 @@ private:
                     ++cumulative_stats_.deferred_prefill_turns;
                     prefill_lane.reset();
                 }
+                // NINFER_DECODE_ROUNDS_PER_PREFILL=N (1..256, default 1 = unchanged): while decode
+                // lanes are running, grant them N rounds per prefill step (gaps patch 0002).
+                if (decode_ran && decode_rounds_since_prefill_ < decode_rounds_per_prefill()) {
+                    ++decode_rounds_since_prefill_;
+                }
+                if (prefill_lane && decode_ran &&
+                    decode_rounds_since_prefill_ < decode_rounds_per_prefill()) {
+                    ++cumulative_stats_.deferred_prefill_turns;
+                    prefill_lane.reset();
+                }
+                if (prefill_lane) { decode_rounds_since_prefill_ = 0; }
                 if (const auto lane = prefill_lane) {
                     const auto request = slots_[*lane];
                     set_host_work_class(HostWorkClass::Prefill);

@@ -175,6 +175,21 @@ void validate_standard_output_controls(const Json& body) {
 }
 
 void validate_compatibility_hints(const Json& body) {
+    // gaps patch 0002: this installation's Strata servers switch a refusal-direction projection per
+    // request with this top-level boolean. This server does not map it, so a request that asks for
+    // it is refused instead of silently answering with the unmodified model.
+    if (body.contains("experimental_speed_projection") &&
+        !body.at("experimental_speed_projection").is_null()) {
+        if (!body.at("experimental_speed_projection").is_boolean()) {
+            bad_request("experimental_speed_projection: true or false",
+                        "experimental_speed_projection");
+        }
+        if (body.at("experimental_speed_projection").get<bool>()) {
+            bad_request("experimental_speed_projection=true requests a control-vector projection, "
+                        "which this server does not map",
+                        "experimental_speed_projection", "speed_projection_not_supported");
+        }
+    }
     // vLLM exposes repetition_penalty, but NInfer's Engine intentionally has no such sampler.
     // The neutral value is accepted so common client defaults remain harmless.
     if (body.contains("repetition_penalty") && !body.at("repetition_penalty").is_null()) {

@@ -10,6 +10,8 @@
 #include "ops/linear/fp8/fp8_volta_qpn_gemm.cuh"
 #include "ops/linear/nvfp4/nvfp4_output.cuh"
 #include "ops/linear/nvfp4/nvfp4_volta_qpn_gemm.cuh"
+#include "ops/linear/fp8/fp8_cutlass_sm70.h"
+#include "ops/linear/nvfp4/nvfp4_cutlass_sm70.h"
 #include "ops/volta_dense.h"
 #endif
 
@@ -63,10 +65,24 @@ void linear_fp32(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy pol
 #ifdef NINFER_VOLTA_BUILD
     if (volta_qpn_fp32(x, w, out, stream)) { return; }
 #endif
-    // Prefill widths: the BF16 route, widened.
+    // Prefill widths: the BF16 projection linear_add runs on one card, widened.
     auto scope        = workspace.scope();
     Tensor projected  = workspace.alloc(DType::BF16, {w.n, x.ne[1]}, 256);
+#ifdef NINFER_VOLTA_BUILD
+    // A QPN-prepacked weight takes the CUTLASS GEMMs, which read the prepacked codes; linear()'s
+    // wide NVFP4 route (the Volta mma GEMM) reads them in native order.
+    if (detail::volta_dense_owns(w)) {
+        if (w.qtype == QType::NVFP4) {
+            detail::nvfp4_cutlass_sm70_launch(x, w, projected, workspace, stream);
+        } else {
+            detail::fp8_cutlass_sm70_launch(x, w, projected, workspace, stream);
+        }
+    } else {
+        linear(x, w, projected, policy, workspace, stream);
+    }
+#else
     linear(x, w, projected, policy, workspace, stream);
+#endif
     const std::int64_t count = static_cast<std::int64_t>(w.n) * x.ne[1];
     bf16_to_fp32_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(projected.data), static_cast<float*>(out.data), count);

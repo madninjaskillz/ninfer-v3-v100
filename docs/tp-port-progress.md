@@ -15,11 +15,26 @@ multi-lane, tests) waits for an OK after the phase 1 numbers.
 3. `712988f95` ops: Volta routes at share shapes (NVFP4 split SwiGLU, FP8 GDN input QPN/CUTLASS,
    conv snapshot/record plans, wrapper checks); `ops::linear_fp32` for the partials.
 
+4. `6afe0c6be`..`5273948a9` build fix, then startup fixes: the planner sizes each op at the
+   rank's shapes, so the FP8 GDN parent (8192 rows), the half-K output projections (3072, 8704)
+   and the gate/up half (17408 rows, NVFP4 and FP8; 6 layers' MLP are FP8) are admitted and
+   planned at the whole profile.
+
+## Phase 1 run (2026-11-27, r4; `tp-probe/res-p1.jsonl`)
+
+| arm | dec 1 | dec 2 total | dec 4 total | prefill 1 | prefill 4 |
+|---|---|---|---|---|---|
+| one card plain (A) | 33.4 | 64.2 | 121.0 | 1286 | 1261 |
+| TP A+B, no MTP | 43.5 | 83.2 | 155.5 | 1011 | 992 |
+
+**The TP text is wrong**: fluent, but not an answer to the prompt (it differs from the first
+token). Decode looks sane and the ~34-token prompts run the wide (T>=33) routes, so the suspect is
+a prefill-width path at share shapes. Check: `--prefill-chunk 32` run (label `p1-tp-chunk32`).
+
 ## Next
 
-- Build `src-tp` into `build-tp` (`tp-probe/build-tp.sh`, done marker `build-tp.done`); fix errors.
-- GPU session: one-card plain vs `--devices 1,0 --tensor-parallel` at 1/2/4 requests + prefill,
-  greedy text compare. Restore merged-inkling-x2 afterwards and check the aliases.
+- Find and fix the wrong-text bug; re-run the bench (numbers may move) and the greedy compare.
+- Then the go/no-go on phase 2.
 
 ## Resume
 

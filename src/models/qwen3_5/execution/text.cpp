@@ -52,6 +52,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
@@ -1722,6 +1723,12 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
         }
     };
 
+    // Diagnostic only (wrong output): NINFER_TP_DIAG_SKIP_ATTENTION=1 leaves the attention layers'
+    // mixers out of the pass, to time what rank 0's attention costs.
+    static const bool skip_attention = [] {
+        const char* value = std::getenv("NINFER_TP_DIAG_SKIP_ATTENTION");
+        return value != nullptr && value[0] == '1';
+    }();
     const auto layers = static_cast<std::uint32_t>(parameters_.text.layers.size());
     for (std::uint32_t layer = 0; layer < layers; ++layer) {
         const auto block = [&](std::size_t rank) -> const BlockParameters& {
@@ -1734,7 +1741,8 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
             if (layer < layer_ready_.size()) {
                 CUDA_CHECK(cudaStreamWaitEvent(entry_stream, layer_ready_[layer], 0));
             }
-            if (full) {
+            if (full && skip_attention) {
+            } else if (full) {
                 exchange_step(1, [&](std::size_t, Tensor& replica) {
                     attn_mix(block(0), replica, compact, ph);
                 });

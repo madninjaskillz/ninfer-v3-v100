@@ -139,11 +139,11 @@ void causal_conv1d_smallt_split_launch(const Tensor& x, const Tensor& weight,
         return;
     case CausalConvSplitGeometry::Rows1024x1024x3072:
         smallt_split_launch<1024, 1024, 3072>(x, weight, conv_state_in, conv_state_out, out0, out1,
-                                              out2, stream);
+                                              out2, stream, gate);
         return;
     case CausalConvSplitGeometry::Rows512x512x1536:
         smallt_split_launch<512, 512, 1536>(x, weight, conv_state_in, conv_state_out, out0, out1,
-                                            out2, stream);
+                                            out2, stream, gate);
         return;
     }
     throw std::logic_error("causal_conv1d: unhandled split geometry");

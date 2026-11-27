@@ -122,6 +122,33 @@ Step 6, proposed layout (not applied; needs the user's OK and a layoutctl change
 - Rollback: switch back to `merged-inkling-x2` (or `merged-a-inkling-b`); the TP build sits
   beside `merged` and nothing else changes.
 
+## Phase 3: make TP faster (approved 2026-11-27)
+
+Builds now go to `builds/merged-tp-<shortsha>` (`build-lock.sh`); `merged-tp-good` is the phase-2
+commit b1a6038ab rebuilt, pinned for the router's TP layout; `merged-tp-20261127` is left alone.
+Measurements: long-prompt bench, even split, `tp-probe/res-p3.jsonl`, logs `logs/*-p3-<tag>*`;
+text compared with one card (`p1-plain-A`) by `tpsum.py`.
+
+Diagnostics first (plain decode, 1 request; wrong output, timing only): base 43.6 tok/s (22.9 ms);
+no exchange waits (`NINFER_TP_DIAG_LOCAL_REDUCE=1`) 49.5, so the waits cost ~2.7 ms per pass;
+attention left out (`NINFER_TP_DIAG_SKIP_ATTENTION=1`) 51.0, so rank-0 attention cost ~3.3 ms.
+Local reduce at 0.6/0.4 gave 45.2 and at 0.4/0.6 48.1, both below even (49.5): rank 1 (PCIe) is
+not the slower card.
+
+Step 1, attention by KV heads (c93c22703..4c43f153f): each rank holds 2 of the 4 KV heads with
+their 12 query heads (input projection rows via `linear_rows`, output projection columns, its KV
+planes as `PagedKVCache` parts). sm_70 int8 small-T (T 1-2) and flash prompt kernels, the fixed
+RoPE and the fused-projection prep gained the 12/2 geometry. `NINFER_TP_ATTENTION=rank0` restores
+rank-0 attention. Result: plain 43.6 -> 44.6; MTP 89.6 / 155.9 / 206.5 (1/2/4), unchanged within
+noise. Text: rep0 parts at char 810/1704 (was identical), rep1 at 404 as before: the attention
+output is now a sum of two partials, a rounding-order change.
+
+Step 2a, output head rows divided (upstream a9587f26d, output head only; c492672c0): plain
+44.6 -> 45.7; MTP 90.9 / 157.7 / 205.5. Text identical to step 1. The real TP test passes (graphs,
+eager, uneven split, MTP: short/long/continuation/repeat identical). Needed: overlapping source
+ranges on one rank upload in separate passes (rank 0 holds the whole head and its share).
+MTP drafts use the optimized proposal head, not the output head, so 2a only helped verify.
+
 ## Resume
 
 Local clone: scratchpad `tp/`. Sync: `git push origin HEAD:refs/heads/tp-sync`, then in

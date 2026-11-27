@@ -100,6 +100,28 @@ Step 5, tests:
 - Upstream's exchange test (`test_tensor_parallel.cu` in `ninfer_multi_gpu_test`) and the parted
   state-image test now build on this fork. Run on A+B: multi-GPU, state image and selection pass.
 
+Negative check: with the wide-route fix undone (`linear_fp32` back on the mma GEMM for prepacked
+weights) all four TP rows fail, `long first difference at token 0`; restored and rebuilt after.
+
+Vision under TP (`--vision`, MTP, even split): loads (KV 443,008 tokens int8, 1.23 GiB free on
+rank 0) and answers an image request exactly as one card does ("RED ON LEFT").
+
+Step 6, proposed layout (not applied; needs the user's OK and a layoutctl change):
+
+- Profile `merged-dense-tp`: the abliterated dense 27B (`dense-pi-abl-v3fork`) on A+B as one
+  server, for when single-request speed matters (Lead or one agent): ~91 tok/s vs 76 on one card
+  with MTP, ~7% more at two requests, ~15% less than two copies at four.
+- Engine options: build `merged-tp-20261127`; `--devices 1,0 --tensor-parallel --spec mtp
+  --draft-tokens 3 --lm-head-draft --max-concurrency 4 --device-state-slots 4 --max-context
+  131072 --kv-capacity auto --kv-dtype int8 --prefill-chunk 2048 --host-context-mib 31744
+  --vision`, env `NINFER_OPENAI_SHARED_PREFIX=structural`, even split (no `--tensor-split`).
+  CPUs from both cards' sets; one port (A's).
+- layoutctl today starts one container per card with one UUID. It needs a two-card card spec
+  (A runs with `NVIDIA_VISIBLE_DEVICES=A,B`, `CUDA_DEVICE_ORDER=PCI_BUS_ID`; B is marked as held
+  by A), and the router/gateway one upstream with 4 lanes instead of two of 4.
+- Rollback: switch back to `merged-inkling-x2` (or `merged-a-inkling-b`); the TP build sits
+  beside `merged` and nothing else changes.
+
 ## Resume
 
 Local clone: scratchpad `tp/`. Sync: `git push origin HEAD:refs/heads/tp-sync`, then in

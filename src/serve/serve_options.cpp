@@ -265,7 +265,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--default-max-tokens N] [--max-output-tokens N] [--default-thinking-budget N] "
            "[--reasoning-loop off|stop|conclude] "
            "[--vision] [--vision-residency resident|overlay] [--vision-max-merged N] "
-           "[--no-cuda-graph] [--no-prefix-reuse] [--devices N,M,...] [--stage-layers A,B,...] "
+           "[--no-cuda-graph] [--no-prefix-reuse] [--devices N,M,...] [--stage-layers A,B,...] [--tensor-parallel] "
            "[--ngram-volume FILE] [--ngram-keepalive-ms N] [--ngram-ram-mib N|auto] [--expert-state FILE|--no-expert-state] [--default-expert-state FILE] "
            "[--vram-headroom-mib N] [--shared-expert-stream] [--mtp-constrained] [--mtp-joint-acceptance] [--mtp-staged-drafts] [--mtp-draft-vocab PATH|auto|off] [--mtp-rows-verify] [--ngram-prefetch] "
            "[--hot-embedding-rows N] [--gdn-head-map] [--moe-precast-input [--moe-gate-up-registers]] "
@@ -1042,6 +1042,8 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
             options.devices = parse_device_list(require_value("--devices"));
         } else if (arg == "--stage-layers") {
             options.stage_layers = parse_stage_layers(require_value("--stage-layers"));
+        } else if (arg == "--tensor-parallel") {
+            options.tensor_parallel = true;
         } else if (arg == "--kv-dtype") {
             const char* form = require_value("--kv-dtype");
             // The last --kv-dtype wins: each form resets the other field.
@@ -1497,6 +1499,9 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
     }
     if (!options.stage_layers.empty() && options.devices.size() < 2) {
         throw std::invalid_argument("--stage-layers needs --devices naming more than one device");
+    }
+    if (options.tensor_parallel && options.devices.size() < 2) {
+        throw std::invalid_argument("--tensor-parallel needs --devices naming more than one device");
     }
     if (options.relaxed_drafting && options.speculative.backend == SpeculativeBackend::None) {
         throw std::invalid_argument("--relaxed-drafting changes which drafts speculative decoding keeps and "

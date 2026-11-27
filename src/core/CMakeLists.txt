@@ -3,6 +3,7 @@ add_library(ninfer_core STATIC
   device.cu
   stage_link.cu
   host_gather.cu
+  tensor_parallel.cu
   dtype.cpp
   host_worker_pool.cpp
   gdn_replay_records.cpp

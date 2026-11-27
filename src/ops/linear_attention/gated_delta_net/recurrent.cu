@@ -326,6 +326,12 @@ void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAll
         launch_replay_fold_fixed<FoldGeometry48x48>(records, states, rows, active_rows, stream);
         return;
     }
+    if (records.spec.qk_heads == FoldGeometry8x24::kQkHeads &&
+        records.spec.value_heads == FoldGeometry8x24::kValueHeads &&
+        records.spec.conv_channels == FoldGeometry8x24::kConvChannels) {
+        launch_replay_fold_fixed<FoldGeometry8x24>(records, states, rows, active_rows, stream);
+        return;
+    }
     throw std::invalid_argument("GDN replay fold launcher received an unregistered geometry");
 }
 

@@ -162,13 +162,25 @@ StateImageDeviceLayout plan_state_image_device_pool(std::span<LayoutBuilder* con
         throw std::invalid_argument("StateImage hidden width must be positive");
     }
     if (shards.empty()) { throw std::invalid_argument("StateImage needs at least one shard"); }
+    const std::uint32_t parts = shards.front().parts;
+    if (parts == 0 || spec.linear.conv_channels % parts != 0 ||
+        spec.linear.value_heads % parts != 0) {
+        throw std::invalid_argument("StateImage parts must divide the state's channels and heads");
+    }
     std::uint32_t next_layer = 0;
-    for (const StateImageShard& shard : shards) {
-        if (shard.first_layer != next_layer || shard.layers == 0 || shard.rank >= builders.size() ||
-            builders[shard.rank] == nullptr) {
+    for (std::size_t index = 0; index < shards.size(); ++index) {
+        const StateImageShard& shard = shards[index];
+        const bool run_start         = shard.part == 0;
+        const bool follows           = run_start || (shards[index - 1].part + 1 == shard.part &&
+                                           shards[index - 1].first_layer == shard.first_layer &&
+                                           shards[index - 1].layers == shard.layers);
+        const bool run_end = index + 1 == shards.size() || shards[index + 1].part == 0;
+        if (shard.parts != parts || shard.part >= parts || !follows ||
+            (run_end && shard.part + 1 != parts) || (run_start && shard.first_layer != next_layer) ||
+            shard.layers == 0 || shard.rank >= builders.size() || builders[shard.rank] == nullptr) {
             throw std::invalid_argument("StateImage shards must cover the layers in order");
         }
-        next_layer += shard.layers;
+        if (run_start) { next_layer += shard.layers; }
     }
     if (next_layer != spec.linear.layers) {
         throw std::invalid_argument("StateImage shards do not cover every Linear Attention layer");
@@ -179,6 +191,8 @@ StateImageDeviceLayout plan_state_image_device_pool(std::span<LayoutBuilder* con
     for (const StateImageShard& shard : shards) {
         LinearAttentionStatePoolSpec shard_spec = spec.linear;
         shard_spec.layers                       = shard.layers;
+        shard_spec.conv_channels /= static_cast<std::int32_t>(parts);
+        shard_spec.value_heads /= static_cast<std::int32_t>(parts);
         out.linear.push_back(plan_linear_attention_state_pool(*builders[shard.rank], shard_spec));
     }
     // The continuation hidden and DFlash local state are read by the head and the draft, which run
@@ -346,8 +360,13 @@ StateImageDevicePool::StateImageDevicePool(std::span<const DeviceSpan> backings,
     // The device components must add up to the host image's geometry: rebuild the whole-model spec
     // from the shards and compare.
     LinearAttentionStatePoolSpec whole = layout.linear.front().spec;
+    const auto parts                   = static_cast<std::int32_t>(layout.shards.front().parts);
     whole.layers                       = 0;
-    for (const auto& shard_layout : layout.linear) { whole.layers += shard_layout.spec.layers; }
+    whole.conv_channels *= parts;
+    whole.value_heads *= parts;
+    for (std::size_t index = 0; index < layout.linear.size(); ++index) {
+        if (layout.shards[index].part == 0) { whole.layers += layout.linear[index].spec.layers; }
+    }
     StateImageSpec device_spec{.linear = whole, .hidden = continuation_hidden_.ne[0]};
     if (layout.dflash_local) {
         device_spec.dflash_local = DFlashLocalStateSpec{
@@ -479,13 +498,15 @@ void StateImageDevicePool::copy_to_host(std::int32_t source, HostStateImageView 
             const Tensor conv       = linear_[index]->conv_slot(local, source);
             CUDA_CHECK(cudaMemcpyAsync(
                 byte_offset(destination.data, host_layout_.linear_conv.offset +
-                                                  layer * host_layout_.linear_conv_layer_bytes),
+                                                  layer * host_layout_.linear_conv_layer_bytes +
+                                                  shards_[index].part * conv.bytes()),
                 conv.data, conv.bytes(), cudaMemcpyDeviceToHost, shard_stream));
             const Tensor recurrent = linear_[index]->recurrent_slot(local, source);
             CUDA_CHECK(cudaMemcpyAsync(
                 byte_offset(destination.data,
                             host_layout_.linear_recurrent.offset +
-                                layer * host_layout_.linear_recurrent_layer_bytes),
+                                layer * host_layout_.linear_recurrent_layer_bytes +
+                                shards_[index].part * recurrent.bytes()),
                 recurrent.data, recurrent.bytes(), cudaMemcpyDeviceToHost, shard_stream));
         }
     }
@@ -524,13 +545,15 @@ void StateImageDevicePool::copy_from_host(HostStateImageConstView source, std::i
             CUDA_CHECK(cudaMemcpyAsync(
                 conv.data,
                 byte_offset(source.data, host_layout_.linear_conv.offset +
-                                             layer * host_layout_.linear_conv_layer_bytes),
+                                             layer * host_layout_.linear_conv_layer_bytes +
+                                             shards_[index].part * conv.bytes()),
                 conv.bytes(), cudaMemcpyHostToDevice, shard_stream));
             const Tensor recurrent = linear_[index]->recurrent_slot(local, destination);
             CUDA_CHECK(cudaMemcpyAsync(
                 recurrent.data,
                 byte_offset(source.data, host_layout_.linear_recurrent.offset +
-                                             layer * host_layout_.linear_recurrent_layer_bytes),
+                                             layer * host_layout_.linear_recurrent_layer_bytes +
+                                             shards_[index].part * recurrent.bytes()),
                 recurrent.bytes(), cudaMemcpyHostToDevice, shard_stream));
         }
     }

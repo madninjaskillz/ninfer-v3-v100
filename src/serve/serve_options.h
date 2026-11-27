@@ -70,6 +70,8 @@ struct ServeOptions {
     std::vector<int> devices;
     // Layers per stage, one count per entry of `devices`. Empty lets the engine choose.
     std::vector<std::uint32_t> stage_layers;
+    // The `devices` share every layer instead (tensor parallelism).
+    bool tensor_parallel = false;
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
     // A per-layer KV cache (--kv-dtype rk4v4x8,int8x8): EngineOptions::kv_layers.
     std::vector<KvCacheStorage> kv_layers;

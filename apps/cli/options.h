@@ -35,6 +35,8 @@ struct Options {
     std::vector<int> devices;
     // Layers per pipeline stage, one count per entry of `devices`. Empty lets the engine choose.
     std::vector<std::uint32_t> stage_layers;
+    // The `devices` share every layer instead (tensor parallelism).
+    bool tensor_parallel = false;
 
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
     std::vector<KvCacheStorage> kv_layers; // a per-layer mix (--kv-dtype rk4v4x8,int8x8)

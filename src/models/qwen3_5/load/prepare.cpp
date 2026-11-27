@@ -3,7 +3,13 @@
 #include "artifact/transcode.h"
 #include "artifact/views.h"
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace ninfer::models::qwen3_5::loading {
 
@@ -24,10 +30,119 @@ WeightId Bindings::parameter(std::string name, artifact::Shape shape,
     }
     PendingWeight pending;
     pending.reference = binder.parameter(name, std::move(shape), residency, exact_format);
+    add_uses(pending, name, inputs);
+    for (const auto& part : pending.reference.binding.parts) {
+        pending.source_objects.push_back(binder.object_id(part.object));
+    }
+    const WeightId id{weights.size()};
+    parameters_.emplace(std::move(name), id);
+    weights.push_back(std::move(pending));
+    return id;
+}
+
+WeightId Bindings::piece(const std::string& name, const artifact::Shape& shape,
+                         const std::vector<std::string>& inputs, std::optional<QType> exact_format,
+                         std::size_t rank, const ParameterPiece& piece) {
+    const auto found = binder.reader().directory().bindings.find(name);
+    if (found == binder.reader().directory().bindings.end()) {
+        throw artifact::ArtifactError("missing logical parameter " + name);
+    }
+    const artifact::Binding& whole = found->second;
+    if (shape.empty() || shape.size() > 2 || weight_element_count(shape) != whole.elements) {
+        throw artifact::ArtifactError(name + ": logical shape differs from Binding coverage");
+    }
+    const std::uint64_t columns = shape.back();
+    const bool matrix           = shape.size() == 2;
+    if (piece.ranges.empty() || (piece.cut == ParameterPiece::Cut::Rows &&
+                                 (!matrix || piece.ranges.size() != 1))) {
+        throw std::invalid_argument(name + ": a row piece takes one range of a matrix's rows");
+    }
+    const ParameterPiece& stored_piece = piece;
+    artifact::Binding binding;
+    std::uint64_t logical   = 0; // the first logical row (matrix) or column (vector) of a part
+    std::uint64_t picked    = 0; // rows (row piece) or columns of the piece
+    for (const auto& part : whole.parts) {
+        const auto stored = binder.reader().geometry(part.object);
+        if (exact_format && stored.format != *exact_format) {
+            throw artifact::ArtifactError(name +
+                                          ": representation does not match its mathematical value type");
+        }
+        if (matrix && (stored.shape.size() != 2 || stored.shape[1] != columns ||
+                       part.begin % columns != 0 || part.end % columns != 0)) {
+            throw artifact::ArtifactError(name + ": a tensor-parallel piece needs parts of whole rows");
+        }
+        if (!matrix && stored.shape.size() != 1) {
+            throw artifact::ArtifactError(name + ": a vector piece needs vector parts");
+        }
+        const std::uint64_t first = matrix ? part.begin / columns : part.begin;
+        const std::uint64_t count = matrix ? (part.end - part.begin) / columns : part.end - part.begin;
+        artifact::ObjectSelection selection;
+        if (piece.cut == ParameterPiece::Cut::Rows) {
+            const auto [begin, end] = piece.ranges.front();
+            const std::uint64_t lo  = std::max(begin, logical);
+            const std::uint64_t hi  = std::min(end, logical + count);
+            if (lo < hi) {
+                selection.row_begin = first + lo - logical;
+                selection.row_end   = first + hi - logical;
+                selection.columns   = {{0, columns}};
+            }
+        } else if (matrix) {
+            selection.row_begin = first;
+            selection.row_end   = first + count;
+            selection.columns   = stored_piece.ranges;
+        } else {
+            selection.row_begin = 0;
+            selection.row_end   = 1;
+            for (const auto& [begin, end] : stored_piece.ranges) {
+                const std::uint64_t lo = std::max(begin, logical);
+                const std::uint64_t hi = std::min(end, logical + count);
+                if (lo < hi) { selection.columns.emplace_back(first + lo - logical, first + hi - logical); }
+            }
+        }
+        logical += count;
+        if (selection.columns.empty()) { continue; }
+        const artifact::ObjectHandle handle =
+            binder.select_device(part.object, std::move(selection), rank);
+        const auto elements = binder.geometry(handle).elements;
+        binding.parts.push_back({handle, 0, elements});
+        binding.elements += elements;
+    }
+    artifact::Shape piece_shape;
+    if (piece.cut == ParameterPiece::Cut::Rows) {
+        picked      = piece.ranges.front().second - piece.ranges.front().first;
+        piece_shape = {picked, columns};
+    } else {
+        for (const auto& [begin, end] : piece.ranges) { picked += end - begin; }
+        piece_shape = matrix ? artifact::Shape{shape[0], picked} : artifact::Shape{picked};
+    }
+    if (binding.elements != weight_element_count(piece_shape)) {
+        throw artifact::ArtifactError(name + ": a tensor-parallel piece leaves the parameter");
+    }
+    PendingWeight pending;
+    pending.reference = {name + "@" + std::to_string(rank), std::move(piece_shape),
+                         std::move(binding), artifact::Residency::Device};
+    add_uses(pending, name, inputs, piece.cut == ParameterPiece::Cut::Rows);
+    for (WeightUse& use : pending.uses) {
+        if (use.hadamard_signs) {
+            throw std::invalid_argument(name + "@" + use.input +
+                                        ": tensor parallelism cannot split a rotated input");
+        }
+    }
+    for (const auto& part : pending.reference.binding.parts) {
+        pending.source_objects.push_back(binder.object_id(part.object));
+    }
+    pending.rank = rank;
+    const WeightId id{weights.size()};
+    weights.push_back(std::move(pending));
+    return id;
+}
+
+void Bindings::add_uses(PendingWeight& pending, const std::string& name,
+                        const std::vector<std::string>& inputs, bool) {
     [[maybe_unused]] bool ggml_block_parameter = !pending.reference.binding.parts.empty();
     for (const auto& part : pending.reference.binding.parts) {
         ggml_block_parameter =
-            ggml_block_parameter && is_ggml_block(binder.reader().geometry(part.object).format);
+            ggml_block_parameter && is_ggml_block(binder.geometry(part.object).format);
     }
     for (const auto& input : inputs) {
         const auto& use = binder.use(name, input);
@@ -77,14 +192,6 @@ WeightId Bindings::parameter(std::string name, artifact::Shape shape,
         }
         pending.uses.push_back(std::move(result));
     }
-    for (const auto& part : pending.reference.binding.parts) {
-        pending.source_objects.push_back(
-            artifact::object_id(binder.reader().directory().object(part.object)));
-    }
-    const WeightId id{weights.size()};
-    parameters_.emplace(std::move(name), id);
-    weights.push_back(std::move(pending));
-    return id;
 }
 
 WeightId Bindings::hadamard_signs(const artifact::Binding& binding, std::uint64_t width,
@@ -145,7 +252,7 @@ bool Bindings::transcode(WeightId id, QType target, std::string_view option) {
     const auto& parameter = at(id);
     bool requested        = false;
     for (const auto& part : parameter.reference.binding.parts) {
-        const auto& geometry = binder.reader().geometry(part.object);
+        const auto geometry = binder.geometry(part.object);
         if (geometry.format == target) { continue; }
         if (geometry.layout != QuantLayout::RowSplit ||
             !artifact::row_split_transcode_supported(geometry.format, target)) {

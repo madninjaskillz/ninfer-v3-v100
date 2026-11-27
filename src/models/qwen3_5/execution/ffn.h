@@ -13,10 +13,12 @@ namespace ninfer::models::qwen3_5::execution {
 [[nodiscard]] std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t first,
                                               std::int32_t last, bool mtp = false,
                                               bool verify = false, bool prefill = false);
+// With `partial`, a dense FFN writes its down projection to that FP32 [hidden, T] matrix instead of
+// adding it to `residual` (a tensor-parallel rank's share, which the exchange adds).
 void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual,
          const ops::SparseMoeHints& hints, WorkspaceArena& workspace, DeviceExecutionView execution,
          bool mtp = false, bool verify = false, InputBasis basis = InputBasis::Primal,
-         bool prefill = false);
+         bool prefill = false, Tensor* partial = nullptr);
 struct LoraBlock;     // execution/lora.h
 struct LoraParameters;
 

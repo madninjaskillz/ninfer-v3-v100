@@ -1,6 +1,7 @@
 #pragma once
 
 #include "artifact/schema.h"
+#include "artifact/selection.h"
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/evictable_weight_pool.h"
@@ -28,6 +29,10 @@ struct DevicePlacement {
     // Which pipeline rank's device arena holds the object; `offset` is relative to that arena.
     // Rank 0 is the primary device, and is the only rank a single-device load ever uses.
     std::size_t rank = 0;
+    // Set for a piece of a stored object (Binder::select_device): `object` is then a handle past
+    // the artifact's objects, and the bytes are `selection` of `source`.
+    std::optional<ObjectHandle> source;
+    std::optional<ObjectSelection> selection;
 };
 
 // Offset inside the one page-locked Host block (Residency::Pinned).
@@ -48,6 +53,8 @@ struct MaterializationPlan {
     const Reader* source           = nullptr;
     std::size_t object_count       = 0;
     std::uint64_t prior_read_bytes = 0;
+    // Pieces of stored objects, handles [object_count, object_count + selected_count).
+    std::size_t selected_count     = 0;
     // One device arena per pipeline rank. Entry 0 is the primary device and always exists, so a
     // single-device plan has exactly one entry and rank 0 owns every device object.
     std::vector<std::uint64_t> device_capacity_by_rank{0};

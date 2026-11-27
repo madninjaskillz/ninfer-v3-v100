@@ -337,6 +337,7 @@ int main(int argc, char** argv) {
         engine_options.device                   = cli.device;
         engine_options.devices                  = cli.devices;
         engine_options.stage_layers             = cli.stage_layers;
+        engine_options.tensor_parallel          = cli.tensor_parallel;
         engine_options.max_context              = cli.max_context;
         engine_options.kv_capacity              = cli.kv_capacity;
         engine_options.prefill_chunk            = cli.prefill_chunk;

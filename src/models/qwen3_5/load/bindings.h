@@ -6,6 +6,7 @@
 #include "models/qwen3_5/weights.h"
 
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -18,6 +19,17 @@ struct PendingWeight {
     artifact::ParameterReference reference;
     std::vector<WeightUse> uses;
     std::vector<std::string> source_objects;
+    // The device a tensor-parallel piece lives on (Bindings::piece); 0 for everything else.
+    std::size_t rank = 0;
+};
+
+// The piece of a parameter one tensor-parallel rank holds: one range of a matrix's rows, or the
+// given ranges of its columns (a vector's elements), side by side. A replica is the one range that
+// covers every column.
+struct ParameterPiece {
+    enum class Cut : std::uint8_t { Rows, Columns };
+    Cut cut = Cut::Rows;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
 };
 
 class Bindings {
@@ -31,6 +43,13 @@ public:
     [[nodiscard]] WeightId direct(std::string name, artifact::Shape shape,
                                   QType format                  = QType::BF16,
                                   artifact::Residency residency = artifact::Residency::Device);
+
+    // Binds `piece` of a parameter as a device weight of its own on `rank`, named `name@rank`.
+    // The stored objects behind the parameter get no device demand from this.
+    [[nodiscard]] WeightId piece(const std::string& name, const artifact::Shape& shape,
+                                 const std::vector<std::string>& inputs,
+                                 std::optional<QType> exact_format, std::size_t rank,
+                                 const ParameterPiece& piece);
 
     [[nodiscard]] const PendingWeight& at(WeightId id) const { return weights.at(id.index); }
 
@@ -51,6 +70,9 @@ public:
     std::vector<PendingWeight> weights;
 
 private:
+    // `whole_gathers` false leaves an input gather out, for a piece that binds its own.
+    void add_uses(PendingWeight& pending, const std::string& name,
+                  const std::vector<std::string>& inputs, bool whole_gathers = true);
     // One device weight per distinct sign binding, however many Uses name it.
     WeightId hadamard_signs(const artifact::Binding& binding, std::uint64_t width,
                             const std::string& use);

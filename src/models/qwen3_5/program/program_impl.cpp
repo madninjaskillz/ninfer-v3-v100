@@ -178,13 +178,30 @@ make_stage_runtime(DeviceContext& device, const execution::Parameters& parameter
     const StageLinkOptions control{.slot_bytes   = (6 * columns + 16) * sizeof(std::int32_t),
                                    .slots        = 2,
                                    .force_staged = force_staged};
+    for (std::size_t stage = 1; stage < stages; ++stage) {
+        runtime->control.emplace_back(device, 0, stage, control);
+    }
+    if (text.tensor_parallel()) {
+        // Rank 0 hands every rank the pass's residual; the layers' sums keep the replicas equal.
+        for (std::size_t rank = 1; rank < stages; ++rank) {
+            runtime->forward.emplace_back(device, 0, rank, residual);
+        }
+        auto& tp = runtime->tensor_parallel.emplace();
+        tp.shard = qwen3_5::tensor_parallel_share(parameters.model.config().text, stages);
+        tp.exchange = std::make_unique<TensorParallelExchange>(
+            device, TensorParallelExchangeOptions{.slot_bytes   = columns * hidden * sizeof(float),
+                                                  .force_staged = force_staged});
+        for (std::size_t rank = 1; rank < stages; ++rank) { tp.joined.emplace_back(device.rank(rank)); }
+        runtime->rank_fences.reserve(device.size());
+        for (std::size_t rank = 0; rank < device.size(); ++rank) {
+            runtime->rank_fences.emplace_back(device.rank(rank));
+        }
+        return runtime;
+    }
     for (std::size_t stage = 0; stage + 1 < stages; ++stage) {
         runtime->forward.emplace_back(device, stage, stage + 1, residual);
     }
     runtime->back.emplace(device, stages - 1, 0, residual);
-    for (std::size_t stage = 1; stage < stages; ++stage) {
-        runtime->control.emplace_back(device, 0, stage, control);
-    }
     // DFlash reads the hidden state after each of its feature layers in rank 0's buffers; a later
     // stage owning some of them sends them back in one block per pass.
     runtime->features.resize(stages - 1);

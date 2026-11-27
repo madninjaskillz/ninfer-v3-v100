@@ -269,6 +269,8 @@ Options parse_options(int argc, char** argv) {
             options.devices = parse_device_list(value(arg));
         } else if (arg == "--stage-layers") {
             options.stage_layers = parse_stage_layers(value(arg));
+        } else if (arg == "--tensor-parallel") {
+            options.tensor_parallel = true;
         } else if (arg == "--kv-dtype") {
             const std::string_view form = value(arg);
             // The last --kv-dtype wins: each form resets the other field.
@@ -455,6 +457,9 @@ Options parse_options(int argc, char** argv) {
     }
     if (!options.stage_layers.empty() && options.devices.size() < 2) {
         throw std::invalid_argument("--stage-layers needs --devices naming more than one device");
+    }
+    if (options.tensor_parallel && options.devices.size() < 2) {
+        throw std::invalid_argument("--tensor-parallel needs --devices naming more than one device");
     }
 
     const bool has_prompt   = !options.prompt.empty();

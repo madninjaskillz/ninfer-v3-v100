@@ -105,12 +105,13 @@ void validate_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, c
     const std::int32_t width       = q.ne[2];
     const std::int32_t rows        = q.ne[3];
     // Blocked: Qwen3.5's grouped heads and Flash-Next's tiled heads expanded to one per value
-    // head; Tiled: Flash-Next's 16 key heads read in place.
+    // head; Tiled: Flash-Next's 16 key heads read in place. 8x24: a 27B layer's share on each of
+    // two tensor-parallel ranks.
     const bool registered_heads =
         map == GdnHeadMap::Tiled
             ? qk_heads == 16 && value_heads == 48
             : (qk_heads == 16 && (value_heads == 48 || value_heads == 32)) ||
-                  (qk_heads == 48 && value_heads == 48);
+                  (qk_heads == 48 && value_heads == 48) || (qk_heads == 8 && value_heads == 24);
     if (!registered_heads || width < 2 || width > 16 || rows <= 0 || rows > kMaximumRows) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported geometry");
     }
@@ -177,7 +178,10 @@ bool is_registered_fold_geometry(const GdnReplayRecordSpec& spec) {
     // Qwen3.8-Flash-Next's tiled heads: q/k already expanded to one key head per value head.
     const bool geometry_tiled =
         spec.qk_heads == 48 && spec.value_heads == 48 && spec.conv_channels == 10240;
-    return spec.layers > 0 && (geometry_48 || geometry_32 || geometry_tiled);
+    // A 27B layer's share on each of two tensor-parallel ranks.
+    const bool geometry_shard =
+        spec.qk_heads == 8 && spec.value_heads == 24 && spec.conv_channels == 5120;
+    return spec.layers > 0 && (geometry_48 || geometry_32 || geometry_tiled || geometry_shard);
 }
 
 void validate_fold_records(const GdnReplayRecords& records) {

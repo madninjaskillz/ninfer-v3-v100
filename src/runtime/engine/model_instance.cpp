@@ -637,7 +637,7 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
     inspect.complete();
     // Every later stage of startup checks its options against the ones the model was loaded with,
     // so the stage split is decided once, here, and carried in the options from then on.
-    if (options.devices.size() > 1 && options.stage_layers.empty()) {
+    if (options.devices.size() > 1 && options.stage_layers.empty() && !options.tensor_parallel) {
         const std::vector<std::size_t> free_now = free_bytes_by_rank(device);
         const std::vector<std::uint64_t> free_bytes(free_now.begin(), free_now.end());
         const models::qwen3_5::StageSizing sizing{

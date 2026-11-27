@@ -388,6 +388,12 @@ PressureOutputs pressure(const char* artifact, const std::vector<int>& devices,
 // when the reference cannot be built.
 std::optional<Outputs> optional_reference(const char* artifact, const Configuration& configuration,
                                           const char* rows) {
+    // The tensor-parallel rows alone compare with the plain and MTP references only.
+    if (flag("NINFER_TEST_TENSOR_PARALLEL_ONLY") &&
+        configuration.backend != ninfer::SpeculativeBackend::Mtp) {
+        std::cout << rows << " rows skipped: NINFER_TEST_TENSOR_PARALLEL_ONLY\n";
+        return std::nullopt;
+    }
     try {
         return generate(artifact, configuration);
     } catch (const std::exception& error) {

@@ -180,7 +180,7 @@ bool volta_linear_swiglu(const Tensor& x, const Weight& w, Tensor& out, Workspac
     if (!volta_dense_owns(w)) { return false; }
     // The whole gate/up, or a tensor-parallel rank's share of it (its gate rows, then its up rows).
     const bool whole = w.n == kGateUpRows;
-    const bool share = w.qtype == QType::NVFP4 && w.n == kGateUpRows / 2;
+    const bool share = w.n == kGateUpRows / 2;
     if ((!whole && !share) || w.k != kGateUpInput) {
         throw std::invalid_argument("Volta linear_swiglu: unsupported gate/up shape");
     }
@@ -208,14 +208,14 @@ bool volta_linear_swiglu(const Tensor& x, const Weight& w, Tensor& out, Workspac
         auto scope     = workspace.scope();
         Tensor gate_up = workspace.alloc(DType::BF16, {w.n, t});
         fp8_linear_swiglu_cutlass_sm70_launch(x, w, gate_up, workspace, stream);
-        silu_mul(gate_up.slice(0, 0, kIntermediate), gate_up.slice(0, kIntermediate, kIntermediate),
+        silu_mul(gate_up.slice(0, 0, intermediate), gate_up.slice(0, intermediate, intermediate),
                  out, stream);
         return true;
     }
     for (std::int32_t begin = 0; begin < t; begin += kFp8GateUpChunk) {
         const std::int32_t active = std::min(kFp8GateUpChunk, t - begin);
         Tensor in  = columns(x, w.k, begin, active);
-        Tensor dst = columns(out, kIntermediate, begin, active);
+        Tensor dst = columns(out, intermediate, begin, active);
         if (!fp8_linear_swiglu_qpn_split_supported(w.k, active)) {
             throw std::logic_error("fp8 Volta linear_swiglu: no QPN split route");
         }

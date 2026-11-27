@@ -136,7 +136,8 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
         input_rows == 5120) {
         return detail::nvfp4_linear_swiglu_workspace_capacity_bytes(policy, min_tokens, max_tokens);
     }
-    if (qtype == QType::FP8_E4M3FN_ROW_BF16 && gate_up_rows == 34816 && input_rows == 5120) {
+    if (qtype == QType::FP8_E4M3FN_ROW_BF16 && (gate_up_rows == 34816 || gate_up_rows == 17408) &&
+        input_rows == 5120) {
         return detail::fp8_linear_swiglu_workspace_capacity_bytes(policy, min_tokens, max_tokens);
     }
     throw std::invalid_argument(std::string("linear_swiglu workspace: unsupported weight format (qtype ") +
@@ -161,11 +162,12 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
     const bool large_shape = x.ne[0] == 5120 && out.ne[0] == 17408 && gate_up_weight.n == 34816 &&
                              gate_up_weight.k == 5120 && gate_up_weight.padded_shape[0] == 34816 &&
                              gate_up_weight.padded_shape[1] == 5120;
-    // A tensor-parallel rank's share: half the gate rows, then half the up rows (Volta NVFP4 only).
+    // A tensor-parallel rank's share: half the gate rows, then half the up rows (Volta NVFP4/FP8).
     const bool share_shape = x.ne[0] == 5120 && out.ne[0] == 8704 && gate_up_weight.n == 17408 &&
                              gate_up_weight.k == 5120 && gate_up_weight.padded_shape[0] == 17408 &&
                              gate_up_weight.padded_shape[1] == 5120 &&
-                             gate_up_weight.qtype == QType::NVFP4;
+                             (gate_up_weight.qtype == QType::NVFP4 ||
+                              gate_up_weight.qtype == QType::FP8_E4M3FN_ROW_BF16);
     const bool q8_shape = x.ne[0] == 2048 && out.ne[0] == 6144 && gate_up_weight.n == 12288 &&
                           gate_up_weight.k == 2048 && gate_up_weight.padded_shape[0] == 12288 &&
                           gate_up_weight.padded_shape[1] == 2048;
@@ -195,7 +197,8 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
         gate_up_weight.qhigh == nullptr && gate_up_weight.high_plane_bytes == 0 && common_row_split;
     const bool nvfp4_weight =
         (large_shape || share_shape) && gate_up_weight.qtype == QType::NVFP4;
-    const bool fp8_weight   = large_shape && gate_up_weight.qtype == QType::FP8_E4M3FN_ROW_BF16;
+    const bool fp8_weight =
+        (large_shape || share_shape) && gate_up_weight.qtype == QType::FP8_E4M3FN_ROW_BF16;
     const bool t2_weight    = large_shape && gate_up_weight.qtype == QType::T2_G128_FP16 &&
                               gate_up_weight.qhigh == nullptr &&
                               gate_up_weight.high_plane_bytes == 0 && common_row_split;

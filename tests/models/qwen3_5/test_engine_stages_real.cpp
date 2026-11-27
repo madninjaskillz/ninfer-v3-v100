@@ -31,6 +31,7 @@
 #include "guarded_main.h"
 #include "ninfer/engine.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
@@ -38,6 +39,7 @@
 #include <iostream>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -60,6 +62,14 @@ struct Configuration {
     // takes its window from the weight tail; a larger pool leaves free pages that the window borrows
     // (the KV loan), which is the path a server with a real context takes.
     std::uint32_t kv_capacity = 2048;
+    // Tensor parallelism over `devices` (each rank a share of every layer), with these per-rank FFN
+    // weights (empty: even). A rank's FP32 partials are summed before the one rounding a single
+    // device does after its whole projection, so greedy tokens may part late in a run: a TP row
+    // passes when every part agrees on at least `agree_tokens` leading tokens (a wrong share or a
+    // wrong prompt-width route parts at the first one).
+    bool tensor_parallel = false;
+    std::vector<double> tensor_split;
+    std::size_t agree_tokens = 0;
 };
 
 // Stage i of a configuration sits on the i-th id of NINFER_TEST_DEVICE_IDS, wrapping around; without
@@ -120,6 +130,8 @@ ninfer::EngineOptions engine_options(const char* artifact, const Configuration& 
     }
     options.devices      = stage_devices(configuration.devices);
     options.stage_layers = configuration.stage_layers;
+    options.tensor_parallel = configuration.tensor_parallel;
+    options.tensor_split    = configuration.tensor_split;
     if (const char* graft = std::getenv("NINFER_TEST_GRAFT"); graft != nullptr && *graft != '\0') {
         options.grafts.push_back(ninfer::GraftSource{.name = "g", .path = graft});
     }
@@ -256,7 +268,14 @@ std::size_t first_difference(const std::vector<ninfer::TokenId>& want,
 
 // Compares one row with its reference, printing each part's verdict. Returns true when identical.
 bool compare(const std::string& label, const Outputs& expected, const Outputs& outputs,
-             bool vision) {
+             bool vision, std::size_t agree_tokens = 0) {
+    // Identical, or (agree_tokens > 0) the same leading tokens, as many as the shorter run has.
+    const auto agree = [&](const std::vector<ninfer::TokenId>& want,
+                           const std::vector<ninfer::TokenId>& got) {
+        if (agree_tokens == 0) { return want == got; }
+        const std::size_t need = std::min({agree_tokens, want.size(), got.size()});
+        return !got.empty() && first_difference(want, got) >= need;
+    };
     struct Part {
         const char* name;
         bool ok;
@@ -264,13 +283,24 @@ bool compare(const std::string& label, const Outputs& expected, const Outputs& o
         const std::vector<ninfer::TokenId>* got;
     };
     std::vector<Part> parts = {
-        {"short", outputs.short_run == expected.short_run, &expected.short_run, &outputs.short_run},
-        {"long", outputs.long_run == expected.long_run, &expected.long_run, &outputs.long_run},
-        {"continuation", outputs.continued_run == expected.continued_run &&
-                             outputs.reused_tokens == expected.reused_tokens,
+        {"short", agree(expected.short_run, outputs.short_run), &expected.short_run,
+         &outputs.short_run},
+        {"long", agree(expected.long_run, outputs.long_run), &expected.long_run, &outputs.long_run},
+        // A TP run that parted inside the long run continues a different text: only its reuse and
+        // its first token are checked then.
+        {"continuation",
+         (agree_tokens == 0 ? outputs.continued_run == expected.continued_run
+                            : outputs.long_run != expected.long_run || agree(expected.continued_run,
+                                                                             outputs.continued_run)) &&
+             (agree_tokens != 0 || outputs.reused_tokens == expected.reused_tokens) &&
+             outputs.reused_tokens != 0,
          &expected.continued_run, &outputs.continued_run},
-        {"exact repeat", outputs.repeat_run == expected.repeat_run &&
-                             outputs.repeat_reused_tokens == expected.repeat_reused_tokens,
+        {"exact repeat",
+         (agree_tokens == 0 ? outputs.repeat_run == expected.repeat_run
+                            : outputs.long_run != expected.long_run || agree(expected.repeat_run,
+                                                                             outputs.repeat_run)) &&
+             (agree_tokens != 0 || outputs.repeat_reused_tokens == expected.repeat_reused_tokens) &&
+             outputs.repeat_reused_tokens != 0,
          &expected.repeat_run, &outputs.repeat_run},
     };
     if (!expected.graft_run.empty()) {
@@ -497,6 +527,32 @@ int run() {
           .vision      = ninfer::VisionResidency::Overlay,
           .kv_capacity = 16384},
          &vision},
+        // Tensor parallelism. The long prompt is 1,301 tokens, so prefill runs the wide routes on
+        // every rank's share (a wrong one there once answered a different prompt fluently while
+        // short prompts stayed right); the short one runs the decode-width routes.
+        {{.label           = "tensor parallel, two ranks",
+          .devices         = {0, 1},
+          .tensor_parallel = true,
+          .agree_tokens    = 8},
+         &plain_reference},
+        {{.label           = "tensor parallel, two ranks, eager",
+          .devices         = {0, 1},
+          .cuda_graph      = false,
+          .tensor_parallel = true,
+          .agree_tokens    = 8},
+         &plain_reference},
+        {{.label           = "tensor parallel, two ranks, uneven FFN split",
+          .devices         = {0, 1},
+          .tensor_parallel = true,
+          .tensor_split    = {0.4, 0.6},
+          .agree_tokens    = 8},
+         &plain_reference},
+        {{.label           = "tensor parallel, two ranks, MTP",
+          .devices         = {0, 1},
+          .backend         = ninfer::SpeculativeBackend::Mtp,
+          .tensor_parallel = true,
+          .agree_tokens    = 8},
+         &mtp},
         {{.label        = "three stages, vision overlay, uneven layers",
           .devices      = {0, 0, 0},
           .stage_layers = {20, 20, 24},
@@ -504,19 +560,32 @@ int run() {
          &vision},
     };
 
+    // NINFER_TEST_TENSOR_PARALLEL_ONLY=1 runs the tensor-parallel rows alone (with their plain and
+    // MTP references), the short check after a tensor-parallel change.
+    const bool tensor_parallel_only = flag("NINFER_TEST_TENSOR_PARALLEL_ONLY");
     int failures = 0;
     for (const Row& row : rows) {
         if (!row.reference->has_value()) { continue; }
+        if (tensor_parallel_only && !row.configuration.tensor_parallel) { continue; }
         if (row.configuration.devices.size() > max_stages) { continue; }
         // A pair of cards that cannot hold the model alone has no single-device row.
         if (split_invariance && row.configuration.devices.empty()) { continue; }
-        const Outputs outputs = generate(artifact, row.configuration);
+        Outputs outputs;
+        try {
+            outputs = generate(artifact, row.configuration);
+        } catch (const std::invalid_argument& error) {
+            // A model tensor parallelism does not serve (no GDN heads or a dense FFN to share).
+            if (!row.configuration.tensor_parallel) { throw; }
+            std::cout << row.configuration.label << ": skip (" << error.what() << ")\n";
+            continue;
+        }
         if (!compare(row.configuration.label, **row.reference, outputs,
-                     row.configuration.vision.has_value())) {
+                     row.configuration.vision.has_value(), row.configuration.agree_tokens)) {
             ++failures;
         }
     }
 
+    if (tensor_parallel_only) { return failures == 0 ? 0 : 1; }
     // Pause and replay under KV pressure, two lanes decoding together.
     const PressureOutputs pressure_reference = pressure(
         artifact, reference_devices,

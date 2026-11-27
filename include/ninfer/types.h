@@ -908,6 +908,9 @@ struct EngineOptions {
     // heads and the dense FFN rows, with attention, the KV cache, the embedding, the head and MTP
     // on the first device. Needs identical devices and a dense Qwen3.5-core model.
     bool tensor_parallel = false;
+    // `--tensor-split`: one weight per device for its share of the dense FFN rows under tensor
+    // parallelism (the GDN heads stay even). Empty shares them equally.
+    std::vector<double> tensor_split;
     std::uint32_t max_context          = 2048; // Logical ceiling of one request or score window.
     KvCapacityPolicy kv_capacity       = KvCapacityPolicy::explicit_capacity(2048);
     // Nonzero makes max_context a ceiling (Generation only; kv_capacity must be explicit and equal

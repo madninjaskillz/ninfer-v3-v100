@@ -265,7 +265,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--default-max-tokens N] [--max-output-tokens N] [--default-thinking-budget N] "
            "[--reasoning-loop off|stop|conclude] "
            "[--vision] [--vision-residency resident|overlay] [--vision-max-merged N] "
-           "[--no-cuda-graph] [--no-prefix-reuse] [--devices N,M,...] [--stage-layers A,B,...] [--tensor-parallel] "
+           "[--no-cuda-graph] [--no-prefix-reuse] [--devices N,M,...] [--stage-layers A,B,...] [--tensor-parallel [--tensor-split W,W,...]] "
            "[--ngram-volume FILE] [--ngram-keepalive-ms N] [--ngram-ram-mib N|auto] [--expert-state FILE|--no-expert-state] [--default-expert-state FILE] "
            "[--vram-headroom-mib N] [--shared-expert-stream] [--mtp-constrained] [--mtp-joint-acceptance] [--mtp-staged-drafts] [--mtp-draft-vocab PATH|auto|off] [--mtp-rows-verify] [--ngram-prefetch] "
            "[--hot-embedding-rows N] [--gdn-head-map] [--moe-precast-input [--moe-gate-up-registers]] "
@@ -1044,6 +1044,19 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
             options.stage_layers = parse_stage_layers(require_value("--stage-layers"));
         } else if (arg == "--tensor-parallel") {
             options.tensor_parallel = true;
+        } else if (arg == "--tensor-split") {
+            options.tensor_split.clear();
+            std::string text = require_value("--tensor-split");
+            std::size_t begin = 0;
+            while (begin <= text.size()) {
+                const std::size_t end = std::min(text.find(',', begin), text.size());
+                const double weight   = std::stod(text.substr(begin, end - begin));
+                if (!(weight > 0.0)) {
+                    throw std::invalid_argument("--tensor-split weights must be positive");
+                }
+                options.tensor_split.push_back(weight);
+                begin = end + 1;
+            }
         } else if (arg == "--kv-dtype") {
             const char* form = require_value("--kv-dtype");
             // The last --kv-dtype wins: each form resets the other field.
@@ -1502,6 +1515,10 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
     }
     if (options.tensor_parallel && options.devices.size() < 2) {
         throw std::invalid_argument("--tensor-parallel needs --devices naming more than one device");
+    }
+    if (!options.tensor_split.empty() &&
+        (!options.tensor_parallel || options.tensor_split.size() != options.devices.size())) {
+        throw std::invalid_argument("--tensor-split needs --tensor-parallel and one weight per device");
     }
     if (options.relaxed_drafting && options.speculative.backend == SpeculativeBackend::None) {
         throw std::invalid_argument("--relaxed-drafting changes which drafts speculative decoding keeps and "

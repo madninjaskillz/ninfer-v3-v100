@@ -1,6 +1,7 @@
 #include "core/tensor_parallel.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 
@@ -71,6 +72,9 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
         }
     }
     transport_ = peer ? TensorParallelTransport::Peer : TensorParallelTransport::StagedHost;
+    std::fprintf(stderr, "tensor-parallel exchange: %zu ranks, %s transport, %zu-byte slots
+",
+                 context.size(), peer ? "peer-read" : "staged-host", slot_bytes_);
     ranks_.resize(context.size());
     try {
         for (std::size_t r = 0; r < ranks_.size(); ++r) {

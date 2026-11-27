@@ -208,16 +208,13 @@ std::size_t linear_add_workspace_capacity_bytes(QType qtype, std::int32_t output
                                                            min_tokens, max_tokens),
             output_rows, input_rows, policy, min_tokens, max_tokens);
     }
-    // A tensor-parallel rank's output projection: its share of the input columns (half or a
-    // quarter of K), whose partial goes through linear_fp32 (a BF16 projection plus the linear's
-    // scratch). The whole-K profile's workspace covers that, so it is planned at the whole K.
-    if ((qtype == QType::NVFP4 || qtype == QType::FP8_E4M3FN_ROW_BF16) && output_rows == 5120) {
-        for (const std::int32_t whole : {6144, 17408}) {
-            if (input_rows * 2 == whole || input_rows * 4 == whole) {
-                return linear_add_workspace_capacity_bytes(qtype, output_rows, whole, policy,
-                                                           min_tokens, max_tokens);
-            }
-        }
+    // A tensor-parallel rank's output projection: its share of the input columns, whose partial
+    // goes through linear_fp32 (a BF16 projection plus the GEMM's scratch). The widest whole-K
+    // profile's workspace covers any share, so a share is planned at it.
+    if ((qtype == QType::NVFP4 || qtype == QType::FP8_E4M3FN_ROW_BF16) && output_rows == 5120 &&
+        input_rows > 0 && input_rows < 17408 && input_rows != 6144 && input_rows % 64 == 0) {
+        return linear_add_workspace_capacity_bytes(qtype, output_rows, 17408, policy, min_tokens,
+                                                   max_tokens);
     }
     if (qtype == QType::NVFP4) {
         const bool supported = (output_rows == detail::Nvfp4N5120K6144::kOutputRows &&

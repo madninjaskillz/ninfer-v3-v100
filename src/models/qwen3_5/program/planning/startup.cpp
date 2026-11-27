@@ -532,8 +532,19 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             }
             auto stage = layout.scope();
             (void)workspace::post_mixer_hidden(layout, config, last);
-            scratch(layout, execution::ffn_workspace_bytes(block.ffn, first, last, false,
-                                                           phase == TextPhase::Verify, prefill));
+            std::size_t ffn_bytes = execution::ffn_workspace_bytes(
+                block.ffn, first, last, false, phase == TextPhase::Verify, prefill);
+            // Tensor parallelism: every rank's workspace has this plan's size, and an uneven
+            // split gives another rank a larger FFN share than rank 0's.
+            if (layers.data() == parameters.text.layers.data()) {
+                const auto index = static_cast<std::size_t>(&block - layers.data());
+                for (const auto& rank : parameters.text.rank_layers) {
+                    ffn_bytes = std::max(ffn_bytes, execution::ffn_workspace_bytes(
+                                                        rank.at(index).ffn, first, last, false,
+                                                        phase == TextPhase::Verify, prefill));
+                }
+            }
+            scratch(layout, ffn_bytes);
             if (lora != nullptr) {
                 scratch(layout, execution::lora_ffn_workspace_bytes(
                                     std::get<execution::DenseParameters>(block.ffn), *lora, first,

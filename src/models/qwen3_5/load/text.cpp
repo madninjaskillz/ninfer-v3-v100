@@ -1,5 +1,7 @@
 #include "models/qwen3_5/load/bindings.h"
 
+#include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <optional>
@@ -129,8 +131,7 @@ GdnWeights bind_gdn_share(Bindings& b, const TextConfig& text, const std::string
 // A rank's share of a dense FFN: its intermediate rows of gate and up, and those input columns of
 // down.
 DenseWeights bind_dense_share(Bindings& b, std::uint64_t h, std::uint64_t intermediate,
-                              const std::string& p, std::size_t rank, std::size_t ranks) {
-    const Range part  = share(intermediate, 1, rank, ranks);
+                              const std::string& p, std::size_t rank, Range part) {
     const auto input  = std::vector<std::string>{p + "ffn_input"};
     // Gate and up stay one fused gate/up weight, as stored: the rank's gate rows, then its up rows.
     const std::vector<WeightId> gate_up = b.joint_rows(
@@ -275,10 +276,37 @@ StagePlan plan_stage_plan(std::uint32_t layers, const LoadOptions& options) {
 
 namespace {
 
+// Each rank's rows of a dense FFN of `intermediate` rows: in proportion to `weights` (one per
+// rank; empty is an even split), in whole 128-row units, the NVFP4 scale tiles' rows (which also
+// keep the down projection's column share on whole 64- and 128-column blocks).
+std::vector<Range> ffn_parts(std::uint64_t intermediate, std::size_t ranks,
+                             const std::vector<double>& weights) {
+    constexpr std::uint64_t kUnit = 128;
+    if (intermediate % kUnit != 0) {
+        throw std::invalid_argument("--tensor-split: the FFN rows are not whole 128-row units");
+    }
+    const std::uint64_t units = intermediate / kUnit;
+    double total              = 0.0;
+    for (std::size_t r = 0; r < ranks; ++r) { total += weights.empty() ? 1.0 : weights.at(r); }
+    std::vector<Range> out;
+    std::uint64_t begin = 0;
+    double sum          = 0.0;
+    for (std::size_t r = 0; r < ranks; ++r) {
+        sum += weights.empty() ? 1.0 : weights.at(r);
+        std::uint64_t end =
+            r + 1 == ranks ? units : static_cast<std::uint64_t>(sum / total * units + 0.5);
+        end = std::clamp<std::uint64_t>(end, begin + 1, units - (ranks - 1 - r));
+        out.push_back({begin * kUnit, end * kUnit});
+        begin = end;
+    }
+    return out;
+}
+
 // Tensor parallelism: rank 0's share of a layer beside its whole attention, and every other
 // rank's share.
 BlockWeights bind_block_shares(Bindings& b, const TextConfig& config, const std::string& p,
                                MixerKind mixer, std::size_t ranks,
+                               const std::vector<double>& split,
                                std::vector<std::vector<RankLayerWeights>>& rank_layers) {
     const auto* dense = std::get_if<DenseConfig>(&config.ffn);
     if (dense == nullptr) {
@@ -292,7 +320,16 @@ BlockWeights bind_block_shares(Bindings& b, const TextConfig& config, const std:
     } else {
         out.mixer = bind_gdn_share(b, config, p, 0, ranks);
     }
-    out.ffn = bind_dense_share(b, config.hidden_size, dense->intermediate_size, p, 0, ranks);
+    const std::vector<Range> parts = ffn_parts(dense->intermediate_size, ranks, split);
+    if (p == "text/layers/0/") {
+        for (std::size_t r = 0; r < parts.size(); ++r) {
+            std::fprintf(stderr, "tensor-parallel FFN rows: rank %zu holds %llu of %llu
+", r,
+                         static_cast<unsigned long long>(parts[r].second - parts[r].first),
+                         static_cast<unsigned long long>(dense->intermediate_size));
+        }
+    }
+    out.ffn = bind_dense_share(b, config.hidden_size, dense->intermediate_size, p, 0, parts[0]);
     for (std::size_t rank = 1; rank < ranks; ++rank) {
         RankLayerWeights share;
         share.input_norm = bind_norm_replica(b, p + "input_norm", config.hidden_size, rank);
@@ -301,7 +338,8 @@ BlockWeights bind_block_shares(Bindings& b, const TextConfig& config, const std:
         if (mixer != MixerKind::FullAttention) {
             share.gdn = bind_gdn_share(b, config, p, rank, ranks);
         }
-        share.ffn = bind_dense_share(b, config.hidden_size, dense->intermediate_size, p, rank, ranks);
+        share.ffn =
+            bind_dense_share(b, config.hidden_size, dense->intermediate_size, p, rank, parts[rank]);
         rank_layers[rank - 1].push_back(std::move(share));
     }
     return out;
@@ -332,7 +370,8 @@ TextWeights bind_text(Bindings& b, const TextConfig& config, const LoadOptions& 
         const std::string prefix = "text/layers/" + std::to_string(i) + "/";
         if (options.tensor_parallel) {
             out.layers.push_back(bind_block_shares(b, config, prefix, config.layer_types[i],
-                                                   options.ranks, out.rank_layers));
+                                                   options.ranks, options.tensor_split,
+                                                   out.rank_layers));
             continue;
         }
         out.layers.push_back(bind_block(b, config, prefix, config.layer_types[i]));

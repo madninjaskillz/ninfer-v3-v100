@@ -180,7 +180,8 @@ bool volta_linear_swiglu(const Tensor& x, const Weight& w, Tensor& out, Workspac
     if (!volta_dense_owns(w)) { return false; }
     // The whole gate/up, or a tensor-parallel rank's share of it (its gate rows, then its up rows).
     const bool whole = w.n == kGateUpRows;
-    const bool share = w.n == kGateUpRows / 2;
+    // A share is whole 128-row units of the gate rows and the same of the up rows.
+    const bool share = w.n < kGateUpRows && w.n > 0 && w.n % 256 == 0;
     if ((!whole && !share) || w.k != kGateUpInput) {
         throw std::invalid_argument("Volta linear_swiglu: unsupported gate/up shape");
     }

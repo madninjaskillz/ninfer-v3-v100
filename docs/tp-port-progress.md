@@ -20,24 +20,29 @@ multi-lane, tests) waits for an OK after the phase 1 numbers.
    and the gate/up half (17408 rows, NVFP4 and FP8; 6 layers' MLP are FP8) are admitted and
    planned at the whole profile.
 
-## Phase 1 run (2026-11-27, r4; `tp-probe/res-p1.jsonl`)
+5. `a8624b412` wrong-text fix: a rank's FP32 partial at prefill widths went through linear(),
+   whose wide NVFP4 route (the Volta mma GEMM) reads codes in native order, but every Volta-owned
+   weight is QPN-prepacked. Wide partials now take the CUTLASS GEMMs linear_add uses on one card.
+
+## Phase 1 result (2026-11-27, r5; `tp-probe/res-p1.jsonl`, logs `tp-probe/logs/*-r5*`)
 
 | arm | dec 1 | dec 2 total | dec 4 total | prefill 1 | prefill 4 |
 |---|---|---|---|---|---|
-| one card plain (A) | 33.4 | 64.2 | 121.0 | 1286 | 1261 |
-| TP A+B, no MTP | 43.5 | 83.2 | 155.5 | 1011 | 992 |
+| one card plain (A), `p1-plain-A` | 33.4 | 64.2 | 121.0 | 1286 | 1261 |
+| TP A+B, no MTP, `p1-tp-fix` | 43.5 | 83.0 | 154.1 | 1333 | 1334 |
 
-**The TP text is wrong**: fluent, but not an answer to the prompt (it differs from the first
-token). Decode looks sane and the ~34-token prompts run the wide (T>=33) routes, so the suspect is
-a prefill-width path at share shapes. Check: `--prefill-chunk 32` run (label `p1-tp-chunk32`).
+Greedy text vs one card: rep 0 identical over 384 tokens; rep 1 parts at char 404 of 1638, where
+the FP32 partial sums round differently from one card's. The short-prompt check
+(`logs/short-p1-tp-r5.log`) is correct. Before the fix the r4 run (`p1-tp`) was fast but wrong.
 
-## Next
+## Next (phase 2, only after an OK)
 
-- Find and fix the wrong-text bug; re-run the bench (numbers may move) and the greedy compare.
-- Then the go/no-go on phase 2.
+MTP under TP, uneven split (rank 0 also holds attention, embedding and head), multi-lane serving,
+tests. Not started.
 
 ## Resume
 
 Local clone: scratchpad `tp/`. Sync: `git push origin HEAD:refs/heads/tp-sync`, then in
-`src-tp`: `git merge --ff-only tp-sync`. Not yet checked at runtime: GDN norm/gating and the
-recurrent update at 8 key / 24 value heads, per-device kernel attribute caches on rank 1.
+`src-tp`: `git merge --ff-only tp-sync`. Build and run: `tp-probe/build-run.sh <tag> [session
+script]` (it builds into `src-tp/build-tp`, installs into `builds/merged-tp-20261127`, offlines
+A and B, runs, and restores the live layout).

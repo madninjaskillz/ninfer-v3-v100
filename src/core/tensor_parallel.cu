@@ -72,8 +72,7 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
         }
     }
     transport_ = peer ? TensorParallelTransport::Peer : TensorParallelTransport::StagedHost;
-    std::fprintf(stderr, "tensor-parallel exchange: %zu ranks, %s transport, %zu-byte slots
-",
+    std::fprintf(stderr, "tensor-parallel exchange: %zu ranks, %s transport, %zu-byte slots\n",
                  context.size(), peer ? "peer-read" : "staged-host", slot_bytes_);
     ranks_.resize(context.size());
     try {

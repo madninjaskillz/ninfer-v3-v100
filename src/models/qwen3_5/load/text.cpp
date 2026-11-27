@@ -323,8 +323,7 @@ BlockWeights bind_block_shares(Bindings& b, const TextConfig& config, const std:
     const std::vector<Range> parts = ffn_parts(dense->intermediate_size, ranks, split);
     if (p == "text/layers/0/") {
         for (std::size_t r = 0; r < parts.size(); ++r) {
-            std::fprintf(stderr, "tensor-parallel FFN rows: rank %zu holds %llu of %llu
-", r,
+            std::fprintf(stderr, "tensor-parallel FFN rows: rank %zu holds %llu of %llu\n", r,
                          static_cast<unsigned long long>(parts[r].second - parts[r].first),
                          static_cast<unsigned long long>(dense->intermediate_size));
         }

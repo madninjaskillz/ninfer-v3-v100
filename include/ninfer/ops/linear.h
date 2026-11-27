@@ -294,4 +294,9 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
 [[nodiscard]] bool linear_columnwise_supported(const Weight& w);
 void linear_columnwise(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy, cudaStream_t stream);
 
+/// linear() into a contiguous FP32 [N,T] output, without rounding the accumulators to BF16: a
+/// tensor-parallel rank's partial of a row-split projection, which the exchange adds.
+void linear_fp32(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
+                 WorkspaceArena& workspace, cudaStream_t stream);
+
 } // namespace ninfer::ops

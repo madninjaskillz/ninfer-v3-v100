@@ -1,0 +1,76 @@
+// linear() into an FP32 output: a tensor-parallel rank's partial of a row-split projection, which
+// the exchange adds in FP32 before the one BF16 rounding (core/tensor_parallel.h).
+#include "ninfer/ops/linear.h"
+
+#include "core/device.h"
+#include "core/weight.h"
+
+#ifdef NINFER_VOLTA_BUILD
+#include "ops/linear/fp8/fp8_output.cuh"
+#include "ops/linear/fp8/fp8_volta_qpn_gemm.cuh"
+#include "ops/linear/nvfp4/nvfp4_output.cuh"
+#include "ops/linear/nvfp4/nvfp4_volta_qpn_gemm.cuh"
+#include "ops/volta_dense.h"
+#endif
+
+#include <cuda_bf16.h>
+
+#include <cstdint>
+#include <stdexcept>
+
+namespace ninfer::ops {
+namespace {
+
+__global__ void bf16_to_fp32_kernel(const __nv_bfloat16* __restrict__ input,
+                                    float* __restrict__ output, std::int64_t count) {
+    const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count) { output[i] = __bfloat162float(input[i]); }
+}
+
+void require_fp32_out(const Tensor& x, const Weight& w, const Tensor& out) {
+    if (x.dtype != DType::BF16 || out.dtype != DType::FP32 || x.ne[0] != w.k ||
+        out.ne[0] != w.n || out.ne[1] != x.ne[1] || !x.is_contiguous() || !out.is_contiguous()) {
+        throw std::invalid_argument("linear_fp32: expected BF16 [K,T] x [N,K] -> FP32 [N,T]");
+    }
+}
+
+#ifdef NINFER_VOLTA_BUILD
+// The QPN GEMMs write FP32 straight from their accumulators at decode and verify widths.
+bool volta_qpn_fp32(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+    using namespace detail;
+    if (!volta_dense_owns(w)) { return false; }
+    const std::int32_t t = x.ne[1];
+    auto* data           = static_cast<float*>(out.data);
+    if (w.qtype == QType::NVFP4) {
+        if (t > kNvfp4VoltaQpnMaxTokens || !nvfp4_volta_qpn_supported(w.n, w.k, t)) {
+            return false;
+        }
+        launch_nvfp4_volta_qpn_with_output(x, w, Nvfp4Fp32ContiguousOutput{data, w.n}, w.n,
+                                           1.0F / w.weight_scale_divisor, stream);
+        return true;
+    }
+    if (t > kFp8VoltaQpnMaxTokens || !fp8_volta_qpn_supported(w.n, w.k, t)) { return false; }
+    launch_fp8_volta_qpn_with_output(x, w, Fp8Fp32ContiguousOutput{data, w.n}, w.n, stream);
+    return true;
+}
+#endif
+
+} // namespace
+
+void linear_fp32(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
+                 WorkspaceArena& workspace, cudaStream_t stream) {
+    require_fp32_out(x, w, out);
+#ifdef NINFER_VOLTA_BUILD
+    if (volta_qpn_fp32(x, w, out, stream)) { return; }
+#endif
+    // Prefill widths: the BF16 route, widened.
+    auto scope        = workspace.scope();
+    Tensor projected  = workspace.alloc(DType::BF16, {w.n, x.ne[1]}, 256);
+    linear(x, w, projected, policy, workspace, stream);
+    const std::int64_t count = static_cast<std::int64_t>(w.n) * x.ne[1];
+    bf16_to_fp32_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(projected.data), static_cast<float*>(out.data), count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace ninfer::ops

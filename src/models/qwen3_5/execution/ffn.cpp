@@ -237,7 +237,7 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
                           : dense->gate_up.policy;
             ops::linear_swiglu(hidden, gu, activation, gate_up_policy, workspace, stream);
         }
-        ops::linear(activation, dense->down.weight, *partial,
+        ops::linear_fp32(activation, dense->down.weight, *partial,
                     prefill ? ops::prefill_phase_policy(dense->down.policy) : dense->down.policy,
                     workspace, stream);
         return;

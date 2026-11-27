@@ -1015,8 +1015,8 @@ void TextContext::project_residual(const Tensor& input, const LinearParameters& 
     }
     auto scope     = work_.scope();
     const Tensor v = rotated_input(input, p.hadamard_signs, work_, ctx_.stream, basis);
-    ops::linear(v, p.weight, *residual_partial_,
-                prefill ? ops::prefill_phase_policy(p.policy) : p.policy, work_, ctx_.stream);
+    ops::linear_fp32(v, p.weight, *residual_partial_,
+                     prefill ? ops::prefill_phase_policy(p.policy) : p.policy, work_, ctx_.stream);
 }
 
 void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase ph) {

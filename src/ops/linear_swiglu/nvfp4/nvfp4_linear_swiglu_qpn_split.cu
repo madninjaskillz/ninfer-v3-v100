@@ -15,7 +15,6 @@ namespace ninfer::ops::detail {
 
 namespace {
 constexpr std::int32_t kIntermediate = 17408; // Nvfp4MlpGateUpGeometry::kOutputRows / 2
-constexpr std::int32_t kMTileOffset  = kIntermediate / 128; // 136, exact
 
 __global__ void bf16_to_fp16_kernel(const __nv_bfloat16* __restrict__ input,
                                     half* __restrict__ output, std::int64_t count) {
@@ -34,6 +33,9 @@ void nvfp4_linear_swiglu_qpn_split_launch(const Tensor& x, const Weight& weight,
                                           cudaStream_t stream) {
     const std::int32_t k = x.ne[0];
     const std::int32_t t = x.ne[1];
+    // Gate rows then up rows: the whole MLP's, or a tensor-parallel rank's share (half of each).
+    const std::int32_t intermediate = weight.n / 2;
+    const std::int32_t m_tile_offset = intermediate / 128; // 136 whole, 68 for a half share
     const float inverse_weight_divisor = 1.0F / weight.weight_scale_divisor;
     auto* x_fp16 = static_cast<half*>(activation_scratch);
     const std::int64_t activation_count = static_cast<std::int64_t>(k) * t;
@@ -41,23 +43,23 @@ void nvfp4_linear_swiglu_qpn_split_launch(const Tensor& x, const Weight& weight,
         static_cast<const __nv_bfloat16*>(x.data), x_fp16, activation_count);
 
     Weight gate_weight = weight;
-    gate_weight.n      = kIntermediate;
+    gate_weight.n      = intermediate;
 
     Weight up_weight = weight;
-    up_weight.n       = kIntermediate;
+    up_weight.n       = intermediate;
     up_weight.qdata   = static_cast<const std::uint8_t*>(weight.qdata) +
-                       static_cast<std::int64_t>(kIntermediate) * (k / 2);
+                       static_cast<std::int64_t>(intermediate) * (k / 2);
     up_weight.scales = static_cast<const std::uint8_t*>(weight.scales) +
-                       static_cast<std::int64_t>(kMTileOffset) * (k / 64) * 512;
+                       static_cast<std::int64_t>(m_tile_offset) * (k / 64) * 512;
 
     launch_nvfp4_volta_qpn_with_fp16_activation(
-        x, gate_weight, x_fp16, Nvfp4Fp32ContiguousOutput{gate_scratch, kIntermediate},
-        kIntermediate, inverse_weight_divisor, stream);
+        x, gate_weight, x_fp16, Nvfp4Fp32ContiguousOutput{gate_scratch, intermediate},
+        intermediate, inverse_weight_divisor, stream);
     launch_nvfp4_volta_qpn_with_fp16_activation(
-        x, up_weight, x_fp16, Nvfp4Fp32ContiguousOutput{up_scratch, kIntermediate},
-        kIntermediate, inverse_weight_divisor, stream);
+        x, up_weight, x_fp16, Nvfp4Fp32ContiguousOutput{up_scratch, intermediate},
+        intermediate, inverse_weight_divisor, stream);
 
-    const std::int64_t elements = static_cast<std::int64_t>(kIntermediate) * t;
+    const std::int64_t elements = static_cast<std::int64_t>(intermediate) * t;
     const int threads           = 256;
     const int blocks = static_cast<int>(std::min<std::int64_t>((elements + threads - 1) / threads, 4096));
     nvfp4_swiglu_fp32_combine_kernel<<<blocks, threads, 0, stream>>>(

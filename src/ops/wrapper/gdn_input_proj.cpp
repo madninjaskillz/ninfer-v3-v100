@@ -28,6 +28,20 @@
 #include <string>
 
 namespace ninfer::ops {
+
+namespace {
+
+// How many tensor-parallel ranks share the dense FP8 GDN projection a weight is a piece of: one
+// for the whole [16384, 5120] parent, two or four for a rank's rows of whole heads.
+std::int32_t fp8_gdn_share(const Weight& weight) {
+    for (const std::int32_t share : {1, 2, 4}) {
+        if (weight.n * share == 16384) { return share; }
+    }
+    return 1; // the shape checks below refuse it
+}
+
+} // namespace
+
 namespace {
 
 bool aligned_to(const void* pointer, std::uintptr_t alignment) {
@@ -346,10 +360,12 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
     }
 
     if (weight.qtype == QType::FP8_E4M3FN_ROW_BF16) {
-        constexpr std::int32_t kHidden  = 5120;
-        constexpr std::int32_t kQkvRows = 10240;
-        constexpr std::int32_t kZRows   = 6144;
-        constexpr std::int32_t kRows    = kQkvRows + kZRows;
+        // One card holds every head; a tensor-parallel rank 1/share of them.
+        const std::int32_t share = fp8_gdn_share(weight);
+        const std::int32_t kHidden  = 5120;
+        const std::int32_t kQkvRows = 10240 / share;
+        const std::int32_t kZRows   = 6144 / share;
+        const std::int32_t kRows    = kQkvRows + kZRows;
         require_matrix(x, kHidden, cols, "x");
         require_matrix(qkv, kQkvRows, cols, "qkv");
         require_matrix(z, kZRows, cols, "z");
@@ -510,13 +526,15 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
     }
 
     if (weight.qtype == QType::FP8_E4M3FN_ROW_BF16) {
-        constexpr std::int32_t kHidden     = 5120;
-        constexpr std::int32_t kQueryRows  = 2048;
-        constexpr std::int32_t kKeyRows    = 2048;
-        constexpr std::int32_t kValueRows  = 6144;
-        constexpr std::int32_t kZRows      = 6144;
-        constexpr std::int32_t kChannels   = kQueryRows + kKeyRows + kValueRows;
-        constexpr std::int32_t kParentRows = kChannels + kZRows;
+        // One card holds every head; a tensor-parallel rank 1/share of them.
+        const std::int32_t share = fp8_gdn_share(weight);
+        const std::int32_t kHidden     = 5120;
+        const std::int32_t kQueryRows  = 2048 / share;
+        const std::int32_t kKeyRows    = 2048 / share;
+        const std::int32_t kValueRows  = 6144 / share;
+        const std::int32_t kZRows      = 6144 / share;
+        const std::int32_t kChannels   = kQueryRows + kKeyRows + kValueRows;
+        const std::int32_t kParentRows = kChannels + kZRows;
         const ConvGeometry geometry        = require_snapshot_input(x, kHidden);
         detail::validate_fp8_weight(weight, "fp8 gdn_input_proj_conv_snapshot");
         if (weight.n != kParentRows || weight.k != kHidden) {
@@ -666,13 +684,15 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
     }
 
     if (weight.qtype == QType::FP8_E4M3FN_ROW_BF16) {
-        constexpr std::int32_t kHidden     = 5120;
-        constexpr std::int32_t kQueryRows  = 2048;
-        constexpr std::int32_t kKeyRows    = 2048;
-        constexpr std::int32_t kValueRows  = 6144;
-        constexpr std::int32_t kZRows      = 6144;
-        constexpr std::int32_t kChannels   = kQueryRows + kKeyRows + kValueRows;
-        constexpr std::int32_t kParentRows = kChannels + kZRows;
+        // One card holds every head; a tensor-parallel rank 1/share of them.
+        const std::int32_t share = fp8_gdn_share(weight);
+        const std::int32_t kHidden     = 5120;
+        const std::int32_t kQueryRows  = 2048 / share;
+        const std::int32_t kKeyRows    = 2048 / share;
+        const std::int32_t kValueRows  = 6144 / share;
+        const std::int32_t kZRows      = 6144 / share;
+        const std::int32_t kChannels   = kQueryRows + kKeyRows + kValueRows;
+        const std::int32_t kParentRows = kChannels + kZRows;
         const ConvGeometry geometry        = require_record_input(x, kHidden);
         detail::validate_fp8_weight(weight, "fp8 gdn_input_proj_conv_record");
         if (weight.n != kParentRows || weight.k != kHidden) {

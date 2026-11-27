@@ -33,8 +33,24 @@ struct Fp8GdnProjectedWorkspace {
 };
 
 template <class Allocator>
-Fp8GdnProjectedWorkspace allocate_projected(Allocator& allocator, std::int32_t columns) {
-    return {allocator.alloc(DType::BF16, {kChannels, columns}, 256)};
+Fp8GdnProjectedWorkspace allocate_projected(Allocator& allocator, std::int32_t columns,
+                                            std::int32_t channels = kChannels) {
+    return {allocator.alloc(DType::BF16, {channels, columns}, 256)};
+}
+
+// The convolution channels and z rows of a weight: the whole model's, or a tensor-parallel rank's
+// share of whole heads (q, k and v rows, then z rows).
+struct GdnRows {
+    std::int32_t channels = kChannels;
+    std::int32_t z        = kZRows;
+};
+
+GdnRows gdn_rows(const Weight& weight, const Tensor& z) {
+    const std::int32_t z_rows = z.ne[0];
+    if (z_rows <= 0 || weight.n <= z_rows) {
+        throw std::invalid_argument("fp8 GDN: z does not fit the weight's rows");
+    }
+    return {weight.n - z_rows, z_rows};
 }
 
 void require_policy(LinearPolicy policy, const char* operation) {
@@ -173,12 +189,13 @@ void launch_snapshot_plan(const Tensor& x, const Weight& weight, const Tensor& c
     const std::int32_t batch             = x.ne[2];
     const std::int32_t aggregate_columns = width * batch;
     auto scope                           = workspace.scope();
-    Fp8GdnProjectedWorkspace scratch     = allocate_projected(workspace, aggregate_columns);
+    const GdnRows rows                   = gdn_rows(weight, z);
+    Fp8GdnProjectedWorkspace scratch     = allocate_projected(workspace, aggregate_columns, rows.channels);
     Tensor x_flat(x.data, DType::BF16, {Fp8N16384K5120::kInputRows, aggregate_columns});
-    Tensor z_flat(z.data, DType::BF16, {kZRows, aggregate_columns});
+    Tensor z_flat(z.data, DType::BF16, {rows.z, aggregate_columns});
     launch_projection(x_flat, weight, scratch.projected, z_flat, plan.schedule, workspace, stream);
 
-    Tensor projected(scratch.projected.data, DType::BF16, {kChannels, width, batch});
+    Tensor projected(scratch.projected.data, DType::BF16, {rows.channels, width, batch});
     gdn_projected_conv_snapshot_launch(projected, conv_weight, conv_states, valid_columns,
                                        initial_slot, snapshot_base_slot, query, key, value, stream);
 }
@@ -198,9 +215,10 @@ void launch_record_plan(const Tensor& x, const Weight& weight, const Tensor& con
     const std::int32_t batch             = x.ne[2];
     const std::int32_t aggregate_columns = width * batch;
     auto scope                           = workspace.scope();
+    const GdnRows rows                   = gdn_rows(weight, z);
     Tensor x_flat(x.data, DType::BF16, {Fp8N16384K5120::kInputRows, aggregate_columns});
-    Tensor record_flat(conv_record.data, DType::BF16, {kChannels, aggregate_columns});
-    Tensor z_flat(z.data, DType::BF16, {kZRows, aggregate_columns});
+    Tensor record_flat(conv_record.data, DType::BF16, {rows.channels, aggregate_columns});
+    Tensor z_flat(z.data, DType::BF16, {rows.z, aggregate_columns});
     launch_projection(x_flat, weight, record_flat, z_flat, plan.schedule, workspace, stream);
     gdn_projected_conv_record_launch(conv_record, conv_weight, conv_states, valid_columns,
                                      initial_slot, query, key, value, stream);

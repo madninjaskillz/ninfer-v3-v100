@@ -46,8 +46,6 @@ constexpr std::int32_t kFp8GateUpChunk = 4;
 
 constexpr std::int32_t kAttnQRows  = 6144;
 constexpr std::int32_t kAttnKvRows = 1024;
-constexpr std::int32_t kGdnQkvRows = 10240;
-constexpr std::int32_t kGdnZRows   = 6144;
 
 bool is_prepacked(const Weight& w) noexcept { return w.layout == QuantLayout::VoltaQpnPrepacked; }
 
@@ -180,10 +178,14 @@ std::size_t volta_linear_workspace_bytes(QType qtype, std::int32_t n, std::int32
 bool volta_linear_swiglu(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& workspace,
                          cudaStream_t stream) {
     if (!volta_dense_owns(w)) { return false; }
-    if (w.n != kGateUpRows || w.k != kGateUpInput) {
+    // The whole gate/up, or a tensor-parallel rank's share of it (its gate rows, then its up rows).
+    const bool whole = w.n == kGateUpRows;
+    const bool share = w.qtype == QType::NVFP4 && w.n == kGateUpRows / 2;
+    if ((!whole && !share) || w.k != kGateUpInput) {
         throw std::invalid_argument("Volta linear_swiglu: unsupported gate/up shape");
     }
-    const std::int32_t t = x.ne[1];
+    const std::int32_t intermediate = w.n / 2;
+    const std::int32_t t            = x.ne[1];
     if (w.qtype == QType::NVFP4) {
         // T=1..32: two QPN passes into FP32 scratch then the combine; wider: CUTLASS + silu_mul.
         if (nvfp4_linear_swiglu_qpn_split_supported(w.k, t)) {
@@ -195,10 +197,10 @@ bool volta_linear_swiglu(const Tensor& x, const Weight& w, Tensor& out, Workspac
             return true;
         }
         auto scope       = workspace.scope();
-        Tensor projected = workspace.alloc(DType::BF16, {kGateUpRows, t}, 256);
+        Tensor projected = workspace.alloc(DType::BF16, {w.n, t}, 256);
         nvfp4_cutlass_sm70_launch(x, w, projected, workspace, stream);
-        silu_mul(projected.slice(0, 0, kIntermediate),
-                 projected.slice(0, kIntermediate, kIntermediate), out, stream);
+        silu_mul(projected.slice(0, 0, intermediate),
+                 projected.slice(0, intermediate, intermediate), out, stream);
         return true;
     }
     // FP8
@@ -369,8 +371,9 @@ bool volta_fp8_gdn_input(const Tensor& x, const Weight& w, Tensor& qkv, Tensor& 
     for (std::int32_t begin = 0; begin < x.ne[1]; begin += chunk) {
         const std::int32_t active = std::min(chunk, x.ne[1] - begin);
         Tensor in  = columns(x, w.k, begin, active);
-        Tensor qc  = columns(qkv, kGdnQkvRows, begin, active);
-        Tensor zc  = columns(z, kGdnZRows, begin, active);
+        // A tensor-parallel share has fewer rows of both.
+        Tensor qc  = columns(qkv, qkv.ne[0], begin, active);
+        Tensor zc  = columns(z, z.ne[0], begin, active);
         if (activation.data != nullptr) {
             fp8_stage_bf16_activation_sm70(in, activation.data, stream);
         }

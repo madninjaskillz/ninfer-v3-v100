@@ -35,10 +35,21 @@ Greedy text vs one card: rep 0 identical over 384 tokens; rep 1 parts at char 40
 the FP32 partial sums round differently from one card's. The short-prompt check
 (`logs/short-p1-tp-r5.log`) is correct. Before the fix the r4 run (`p1-tp`) was fast but wrong.
 
-## Next (phase 2, only after an OK)
+## Phase 2 (approved 2026-11-27)
 
-MTP under TP, uneven split (rank 0 also holds attention, embedding and head), multi-lane serving,
-tests. Not started.
+Step 1, MTP under TP: runs as ported, no code change (`--spec mtp --draft-tokens 3
+--lm-head-draft`). Run m1, `tp-probe/res-p2.jsonl`, logs `tp-probe/logs/*-m1*`:
+
+| arm | dec 1 | dec 2 total | dec 4 total |
+|---|---|---|---|
+| one card MTP (`merged-mtp-A`, earlier probe) | 76.1 | - | 163.1 |
+| two copies MTP (earlier probe) | 76 | 144.5 | 241 |
+| TP A+B MTP (`p2-tp-mtp`) | 90.5 | 155.9 | 209.5 |
+
+Greedy text: rep 0 identical to one card plain; rep 1 parts at char 404 as plain TP does (one-card
+MTP itself parts from one-card plain at 810/1230). MTP acceptance ~54% (239/431, 234/444).
+
+Next: port upstream's `--tensor-split` and transport choice (step 2), then overlap, lanes, tests.
 
 ## Resume
 

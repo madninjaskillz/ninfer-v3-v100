@@ -115,6 +115,121 @@ void ggml_blocks() {
     require(refused, "a column bound inside a block is refused");
 }
 
+// The byte image of a piece gathered by `runs` from `source`, with every destination byte written
+// exactly once inside the piece.
+std::vector<std::uint8_t> gather(const WeightGeometry& piece, const std::vector<SelectedRun>& runs,
+                                 const std::vector<std::uint8_t>& source) {
+    std::vector<std::uint8_t> out(piece.bytes, 0);
+    std::vector<bool> written(piece.bytes, false);
+    for (const auto& run : runs) {
+        require(run.source + run.bytes <= source.size(), "a run reads inside the stored object");
+        require(run.destination + run.bytes <= piece.bytes, "a run writes inside the piece");
+        for (std::uint64_t i = 0; i < run.bytes; ++i) {
+            require(!written[run.destination + i], "no piece byte is written twice");
+            written[run.destination + i] = true;
+            out[run.destination + i]     = source[run.source + i];
+        }
+    }
+    return out;
+}
+
+std::vector<std::uint8_t> pattern(std::uint64_t bytes) {
+    std::vector<std::uint8_t> out(bytes);
+    for (std::uint64_t i = 0; i < bytes; ++i) {
+        out[i] = static_cast<std::uint8_t>((i * 131 + (i >> 8) * 7 + (i >> 16)) & 0xff);
+    }
+    return out;
+}
+
+// A fused projection's share: several row ranges of a row-scaled FP8 matrix, stacked, each row with
+// its own BF16 scale.
+void row_scaled_fp8_ranges() {
+    const auto whole = stored(QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, {64, 256});
+    ObjectSelection selection;
+    selection.row_ranges = {{8, 16}, {40, 44}};
+    selection.columns    = {{0, 256}};
+    const auto piece     = selected_geometry(whole, selection);
+    require(piece.shape == std::vector<std::uint64_t>({12, 256}), "the ranges stack their rows");
+    const auto source = pattern(whole.bytes);
+    const auto got    = gather(piece, selected_runs(whole, selection), source);
+    std::uint64_t row = 0;
+    for (const auto& [begin, end] : selection.row_ranges) {
+        for (std::uint64_t r = begin; r < end; ++r, ++row) {
+            for (std::uint64_t c = 0; c < 256; ++c) {
+                require(got[row * 256 + c] == source[r * 256 + c], "an FP8 code moved wrong");
+            }
+            for (std::uint64_t b = 0; b < 2; ++b) {
+                require(got[piece.scale_offset + row * 2 + b] ==
+                            source[whole.scale_offset + r * 2 + b],
+                        "a row kept another row's scale");
+            }
+        }
+    }
+    // Its K share: whole rows of columns, each row its own scale.
+    ObjectSelection columns;
+    columns.row_begin = 0;
+    columns.row_end   = 64;
+    columns.columns   = {{128, 256}};
+    const auto half   = selected_geometry(whole, columns);
+    const auto cut    = gather(half, selected_runs(whole, columns), source);
+    for (std::uint64_t r = 0; r < 64; ++r) {
+        for (std::uint64_t c = 0; c < 128; ++c) {
+            require(cut[r * 128 + c] == source[r * 256 + 128 + c], "an FP8 column share moved wrong");
+        }
+        require(cut[half.scale_offset + r * 2] == source[whole.scale_offset + r * 2],
+                "a column share lost its row scale");
+    }
+}
+
+// NVFP4 with 512-byte scale tiles of 128 rows by 64 columns, row tiles major: a row-range share keeps
+// whole tile rows, a column share whole tiles, and both the tensor's global divisor.
+void block_scaled_nvfp4_ranges() {
+    const auto whole = stored(QType::NVFP4, QuantLayout::BlockScaleK16M128x4, {512, 512});
+    const std::uint64_t tiles = 512 / 64;
+    const auto source         = pattern(whole.bytes);
+    ObjectSelection selection;
+    selection.row_ranges = {{128, 256}, {384, 512}};
+    selection.columns    = {{0, 512}};
+    const auto piece     = selected_geometry(whole, selection);
+    const auto got       = gather(piece, selected_runs(whole, selection), source);
+    std::uint64_t row = 0;
+    for (const auto& [begin, end] : selection.row_ranges) {
+        for (std::uint64_t r = begin; r < end; ++r, ++row) {
+            for (std::uint64_t b = 0; b < 256; ++b) {
+                require(got[row * 256 + b] == source[r * 256 + b], "an NVFP4 code row moved wrong");
+            }
+        }
+    }
+    for (std::uint64_t t = 0; t < 2 * tiles * 512; ++t) {
+        const std::uint64_t tile_row = t / (tiles * 512) == 0 ? 1 : 3;
+        require(got[piece.scale_offset + t] ==
+                    source[whole.scale_offset + tile_row * tiles * 512 + t % (tiles * 512)],
+                "a scale tile row moved wrong");
+    }
+    for (std::uint64_t b = 0; b < 4; ++b) {
+        require(got[piece.divisor_offset + b] == source[whole.divisor_offset + b],
+                "the piece lost the global divisor");
+    }
+    ObjectSelection columns;
+    columns.row_begin = 0;
+    columns.row_end   = 512;
+    columns.columns   = {{192, 384}};
+    const auto cut_geometry = selected_geometry(whole, columns);
+    const auto cut          = gather(cut_geometry, selected_runs(whole, columns), source);
+    for (std::uint64_t r = 0; r < 512; ++r) {
+        for (std::uint64_t b = 0; b < 96; ++b) {
+            require(cut[r * 96 + b] == source[r * 256 + 96 + b], "an NVFP4 column share moved wrong");
+        }
+    }
+    for (std::uint64_t tile_row = 0; tile_row < 4; ++tile_row) {
+        for (std::uint64_t t = 0; t < 3 * 512; ++t) {
+            require(cut[cut_geometry.scale_offset + tile_row * 3 * 512 + t] ==
+                        source[whole.scale_offset + (tile_row * tiles + 3) * 512 + t],
+                    "a column share's scale tiles moved wrong");
+        }
+    }
+}
+
 void refusals() {
     const auto whole = stored(QType::FP32, QuantLayout::Contiguous, {6, 8});
     const ObjectSelection bad[] = {
@@ -150,6 +265,8 @@ int main() {
         contiguous_matrix();
         vector_object();
         ggml_blocks();
+        row_scaled_fp8_ranges();
+        block_scaled_nvfp4_ranges();
         refusals();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

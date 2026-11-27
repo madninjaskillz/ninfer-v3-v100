@@ -33,12 +33,21 @@ namespace {
 
 // How many tensor-parallel ranks share the dense FP8 GDN projection a weight is a piece of: one
 // for the whole [16384, 5120] parent, two or four for a rank's rows of whole heads.
-std::int32_t fp8_gdn_share(const Weight& weight) {
+std::int32_t fp8_gdn_share_of_rows(std::int32_t rows) {
     for (const std::int32_t share : {1, 2, 4}) {
-        if (weight.n * share == 16384) { return share; }
+        if (rows * share == 16384) { return share; }
     }
     return 1; // the shape checks below refuse it
 }
+
+std::int32_t fp8_gdn_share(const Weight& weight) { return fp8_gdn_share_of_rows(weight.n); }
+
+// The whole FP8 parent, or a tensor-parallel rank's share of it. A share's workspace is sized at
+// the whole parent's profile, which covers it (every scratch scales with the rows).
+bool fp8_gdn_parent_rows(std::int32_t rows) {
+    return rows * fp8_gdn_share_of_rows(rows) == 16384;
+}
+
 
 } // namespace
 
@@ -976,7 +985,7 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int
         return detail::nvfp4_gdn_input_workspace_capacity_bytes(policy, min_tokens, max_tokens);
     }
     if (parent_qtype == QType::FP8_E4M3FN_ROW_BF16) {
-        if (parent_rows != detail::Fp8N16384K5120::kOutputRows ||
+        if (!fp8_gdn_parent_rows(parent_rows) ||
             input_rows != detail::Fp8N16384K5120::kInputRows) {
             throw std::invalid_argument("gdn_input_proj workspace: unsupported FP8 profile");
         }
@@ -1047,7 +1056,7 @@ std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
     reject_scout_a4(policy);
     require_snapshot_capacity_domain(batch_size, min_width, max_width);
     if (parent_qtype == QType::FP8_E4M3FN_ROW_BF16 &&
-        parent_rows == detail::Fp8N16384K5120::kOutputRows &&
+        fp8_gdn_parent_rows(parent_rows) &&
         input_rows == detail::Fp8N16384K5120::kInputRows) {
         return detail::fp8_gdn_snapshot_workspace_capacity_bytes(policy, batch_size, min_width,
                                                                  max_width);
@@ -1149,7 +1158,7 @@ std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
     reject_scout_a4(policy);
     require_record_capacity_domain(batch_size, min_width, max_width);
     if (parent_qtype == QType::FP8_E4M3FN_ROW_BF16 &&
-        parent_rows == detail::Fp8N16384K5120::kOutputRows &&
+        fp8_gdn_parent_rows(parent_rows) &&
         input_rows == detail::Fp8N16384K5120::kInputRows) {
         return detail::fp8_gdn_record_workspace_capacity_bytes(policy, batch_size, min_width,
                                                                max_width);

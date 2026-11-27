@@ -43,7 +43,10 @@ namespace ninfer {
 //               every other rank's counter reaching its own before it reads their partials. Every
 //               rank publishes once per exchange, so the counters advance together; no
 //               cross-device stream dependency is left in the pass. NINFER_TP_EXCHANGE=flags.
-enum class TensorParallelTransport { Peer, StagedHost, PeerFlags };
+//   HostFlags   the same counters, but each rank's partial and counter live in pinned, mapped host
+//               memory: a publish kernel copies the partial there and then bumps the counter, and
+//               the reduce reads the other ranks' host copies. NINFER_TP_EXCHANGE=hostflags.
+enum class TensorParallelTransport { Peer, StagedHost, PeerFlags, HostFlags };
 
 struct TensorParallelExchangeOptions {
     // Largest partial one slot holds.
@@ -85,6 +88,10 @@ private:
         std::array<cudaEvent_t, kSlots> published{};
         // PeerFlags: how many exchanges this rank has published, in its device memory.
         unsigned int* counter = nullptr;
+        // HostFlags: the counter the other ranks read, in mapped host memory (`counter` is this
+        // rank's device copy of it), and the publish kernel's block ticket.
+        unsigned int* host_counter = nullptr;
+        unsigned int* ticket       = nullptr;
     };
 
     void release() noexcept;
@@ -102,6 +109,11 @@ void tensor_parallel_reduce(__nv_bfloat16* residual, const float* const* parts, 
                             std::int64_t values, cudaStream_t stream);
 // PeerFlags: bumps `counter` once the stream's earlier writes are visible to the peers.
 void tensor_parallel_publish_counter(unsigned int* counter, cudaStream_t stream);
+// HostFlags: copies `values` floats of `source` to the mapped `host` slot, then bumps `counter`
+// and stores it to `host_counter`, once every block's copy is visible.
+void tensor_parallel_publish_host(const float* source, float* host, std::int64_t values,
+                                  unsigned int* ticket, unsigned int* counter,
+                                  unsigned int* host_counter, cudaStream_t stream);
 // PeerFlags: the reduction above, once every `waits[i]` (another rank's counter) has reached
 // `own` (this rank's).
 void tensor_parallel_counted_reduce(__nv_bfloat16* residual, const float* const* parts,

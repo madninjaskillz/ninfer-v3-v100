@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 
 namespace ninfer::ops {
 namespace {
@@ -138,7 +139,9 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
     if (qtype == QType::FP8_E4M3FN_ROW_BF16 && gate_up_rows == 34816 && input_rows == 5120) {
         return detail::fp8_linear_swiglu_workspace_capacity_bytes(policy, min_tokens, max_tokens);
     }
-    throw std::invalid_argument("linear_swiglu workspace: unsupported weight format");
+    throw std::invalid_argument(std::string("linear_swiglu workspace: unsupported weight format (qtype ") +
+                                std::to_string(static_cast<int>(qtype)) + ", rows " +
+                                std::to_string(gate_up_rows) + ", k " + std::to_string(input_rows) + ")");
 }
 
 std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gate_up_rows,

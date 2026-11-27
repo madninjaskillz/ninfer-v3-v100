@@ -225,7 +225,9 @@ std::size_t linear_add_workspace_capacity_bytes(QType qtype, std::int32_t output
                                (output_rows == detail::Nvfp4N5120K17408::kOutputRows &&
                                 input_rows == detail::Nvfp4N5120K17408::kInputRows);
         if (!supported) {
-            throw std::invalid_argument("linear_add workspace: unsupported NVFP4 profile");
+            throw std::invalid_argument(std::string("linear_add workspace: unsupported NVFP4 profile (qtype ") +
+                                std::to_string(static_cast<int>(qtype)) + ", rows " +
+                                std::to_string(output_rows) + ", k " + std::to_string(input_rows) + ")");
         }
         return detail::nvfp4_linear_add_workspace_capacity_bytes(output_rows, input_rows, policy,
                                                                  min_tokens, max_tokens);
@@ -236,7 +238,9 @@ std::size_t linear_add_workspace_capacity_bytes(QType qtype, std::int32_t output
                                (output_rows == detail::Fp8N5120K17408::kOutputRows &&
                                 input_rows == detail::Fp8N5120K17408::kInputRows);
         if (!supported) {
-            throw std::invalid_argument("linear_add workspace: unsupported FP8 profile");
+            throw std::invalid_argument(std::string("linear_add workspace: unsupported FP8 profile (qtype ") +
+                                std::to_string(static_cast<int>(qtype)) + ", rows " +
+                                std::to_string(output_rows) + ", k " + std::to_string(input_rows) + ")");
         }
         return detail::fp8_linear_add_workspace_capacity_bytes(output_rows, input_rows, policy,
                                                                min_tokens, max_tokens);
@@ -247,7 +251,9 @@ std::size_t linear_add_workspace_capacity_bytes(QType qtype, std::int32_t output
         return detail::ggml_linear_workspace_capacity_bytes(qtype, output_rows, input_rows, true,
                                                             min_tokens, max_tokens);
     }
-    throw std::invalid_argument("linear_add workspace: unsupported weight format");
+    throw std::invalid_argument(std::string("linear_add workspace: unsupported weight format (qtype ") +
+                                std::to_string(static_cast<int>(qtype)) + ", rows " +
+                                std::to_string(output_rows) + ", k " + std::to_string(input_rows) + ")");
 }
 
 void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, WorkspaceArena& ws,

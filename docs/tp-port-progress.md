@@ -49,7 +49,56 @@ Step 1, MTP under TP: runs as ported, no code change (`--spec mtp --draft-tokens
 Greedy text: rep 0 identical to one card plain; rep 1 parts at char 404 as plain TP does (one-card
 MTP itself parts from one-card plain at 810/1230). MTP acceptance ~54% (239/431, 234/444).
 
-Next: port upstream's `--tensor-split` and transport choice (step 2), then overlap, lanes, tests.
+Step 2, `--tensor-split W,W` (serve option, FFN rows only, 128-row units; logged as
+`tensor-parallel FFN rows: rank r holds n of 17408`). TP+MTP, dec 1, 2 reps each (runs s1-s4):
+
+| FFN split (rank 0 = SXM3 / rank 1 = PCIe) | dec 1 |
+|---|---|
+| 0.5/0.5 (three sessions) | 90.5, 90.7, 89.4 |
+| 0.55/0.45 (two sessions) | 92.9, 92.9 |
+| 0.58/0.42 | 91.1 |
+| 0.6/0.4 | 88.9 |
+| 0.65/0.35 | 86.4 |
+| 0.45/0.55 | 88.0 |
+| 0.4/0.6 | 83.7 / 77.6 |
+| 0.3/0.7, 0.25/0.75, 0.35/0.65 (before the schedule fix) | 74-80 |
+
+- Uneven shares first lost the tuned split-half QPN GEMV schedule (only n == 17408 took it):
+  every share below 16384 rows now does (commit "sm_70: every gate/up share ...").
+- Barriers separate the GDN, attention and FFN segments, so the split only balances the FFN
+  segment; rank 0's attention, head and MTP draft idle rank 1 whatever the split.
+- 0.55/0.45 is about 2% over even, inside the run-to-run spread of even (89.1-92.4 per rep).
+  Its greedy text is fluent but parts earlier (rep 1 at char 22, a different title wording) as
+  the sum order changes; even parts at char 404. Recommendation: keep the even split.
+- Transport: `auto` picks peer-read on A+B (logged). Forcing staged-host costs ~4% (87.0 vs
+  90.7), so the exchange is a small part of a token; upstream's peer-write (491401110, ~1000
+  lines) is not ported, it could win at most a few percent.
+
+Step 3, overlap: not done. The exchange's whole cost bound is the ~4% above, and overlapping it
+needs the pass split into per-rank pipelined segments under graph capture. The real lever is the
+rank-0-only work: attention split by KV heads and a split output head (upstream 2e47bd3aa,
+12aaf40cc, e6ef990b9), each a large port.
+
+Step 4, lanes (`max-concurrency 5`, `device-state-slots 5`, even split, MTP; run l5 and s4):
+
+| arm | dec 1 | dec 2 total | dec 4 total |
+|---|---|---|---|
+| two copies MTP (earlier probe) | 76 | 144.5 | 241 |
+| TP+MTP, 4 lanes (m1) | 90.5 | 155.9 | 209.5 |
+| TP+MTP, 5 lanes (l5) | 89.4 | 153.3 | 204.8 |
+| TP+MTP 0.5/0.5, 4 lanes (s4) | 90.7 | 155.1 | 207.9 |
+| TP+MTP 0.55/0.45, 4 lanes (s4) | 92.9 | 157.9 | 209.2 |
+
+TP wins one request by ~19% and two by ~7%; two copies win four by ~15%. Five lanes cost
+nothing measurable over four.
+
+Step 5, tests:
+- `ninfer_qwen3_5_stages_real_test`: tensor-parallel rows (graphs, eager, 0.4/0.6 split, MTP)
+  against one device on the 1,301-token prompt and the short one, passing on the first 8 tokens
+  of each part. `NINFER_TEST_TENSOR_PARALLEL_ONLY=1` runs just them.
+- `ninfer_artifact_selection_test`: row ranges and K shares of row-scaled FP8 and NVFP4.
+- Upstream's exchange test (`test_tensor_parallel.cu` in `ninfer_multi_gpu_test`) and the parted
+  state-image test now build on this fork. Run on A+B: multi-GPU, state image and selection pass.
 
 ## Resume
 

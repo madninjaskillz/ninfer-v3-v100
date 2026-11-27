@@ -38,7 +38,12 @@ namespace ninfer {
 //               ranks' device slots directly.
 //   StagedHost  a publish copies the slot into a pinned, mapped host slot, and a reduce reads the
 //               other ranks' host slots across the bus. Works between any two cards.
-enum class TensorParallelTransport { Peer, StagedHost };
+//   PeerFlags   peer access as Peer, but ordered by counters instead of events: a publish bumps the
+//               rank's counter in its own memory after its partial, and the reduce kernel spins on
+//               every other rank's counter reaching its own before it reads their partials. Every
+//               rank publishes once per exchange, so the counters advance together; no
+//               cross-device stream dependency is left in the pass. NINFER_TP_EXCHANGE=flags.
+enum class TensorParallelTransport { Peer, StagedHost, PeerFlags };
 
 struct TensorParallelExchangeOptions {
     // Largest partial one slot holds.
@@ -78,6 +83,8 @@ private:
         std::array<float*, kSlots> device_slot{};
         std::array<float*, kSlots> host_slot{};
         std::array<cudaEvent_t, kSlots> published{};
+        // PeerFlags: how many exchanges this rank has published, in its device memory.
+        unsigned int* counter = nullptr;
     };
 
     void release() noexcept;
@@ -93,6 +100,14 @@ namespace detail {
 // One rank's reduction: residual[i] <- bf16(float(residual[i]) + ((part[0][i] + part[1][i]) + ...)).
 void tensor_parallel_reduce(__nv_bfloat16* residual, const float* const* parts, std::size_t count,
                             std::int64_t values, cudaStream_t stream);
+// PeerFlags: bumps `counter` once the stream's earlier writes are visible to the peers.
+void tensor_parallel_publish_counter(unsigned int* counter, cudaStream_t stream);
+// PeerFlags: the reduction above, once every `waits[i]` (another rank's counter) has reached
+// `own` (this rank's).
+void tensor_parallel_counted_reduce(__nv_bfloat16* residual, const float* const* parts,
+                                    std::size_t count, std::int64_t values,
+                                    const unsigned int* own, const unsigned int* const* waits,
+                                    std::size_t wait_count, cudaStream_t stream);
 
 } // namespace detail
 

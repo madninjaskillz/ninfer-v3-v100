@@ -32,9 +32,74 @@ __global__ void tensor_parallel_reduce_kernel(__nv_bfloat16* __restrict__ residu
     }
 }
 
+struct CounterSet {
+    const unsigned int* counter[kMaxRanks];
+    int count;
+};
+
+__global__ void tensor_parallel_publish_counter_kernel(unsigned int* counter) {
+    __threadfence_system();
+    atomicAdd(counter, 1U);
+    __threadfence_system();
+}
+
+// The same sums as tensor_parallel_reduce_kernel, after every block has seen each other rank's
+// counter reach this rank's. The other ranks' partials are read past the caches: a slot holds a
+// new partial two exchanges later at the same address.
+__global__ void tensor_parallel_counted_reduce_kernel(__nv_bfloat16* __restrict__ residual,
+                                                      PartialSet parts, std::int64_t values,
+                                                      const unsigned int* own, CounterSet waits) {
+    if (threadIdx.x == 0) {
+        const unsigned int want = *reinterpret_cast<const volatile unsigned int*>(own);
+        for (int r = 0; r < waits.count; ++r) {
+            const volatile unsigned int* other =
+                reinterpret_cast<const volatile unsigned int*>(waits.counter[r]);
+            while (static_cast<int>(*other - want) < 0) {}
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+    const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+    for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < values; i += stride) {
+        float sum = 0.0F;
+        for (int r = 0; r < parts.count; ++r) {
+            const float value = __ldcv(parts.part[r] + i);
+            sum               = r == 0 ? value : sum + value;
+        }
+        residual[i] = __float2bfloat16(__bfloat162float(residual[i]) + sum);
+    }
+}
+
 } // namespace
 
 namespace detail {
+
+void tensor_parallel_publish_counter(unsigned int* counter, cudaStream_t stream) {
+    tensor_parallel_publish_counter_kernel<<<1, 1, 0, stream>>>(counter);
+    check(cudaGetLastError(), "publish counter launch");
+}
+
+void tensor_parallel_counted_reduce(__nv_bfloat16* residual, const float* const* parts,
+                                    std::size_t count, std::int64_t values,
+                                    const unsigned int* own, const unsigned int* const* waits,
+                                    std::size_t wait_count, cudaStream_t stream) {
+    if (count == 0 || count > kMaxRanks || values < 0 || wait_count > kMaxRanks) {
+        throw std::invalid_argument("tensor_parallel_counted_reduce: invalid counts");
+    }
+    PartialSet set{};
+    for (std::size_t r = 0; r < count; ++r) { set.part[r] = parts[r]; }
+    set.count = static_cast<int>(count);
+    CounterSet wait{};
+    for (std::size_t r = 0; r < wait_count; ++r) { wait.counter[r] = waits[r]; }
+    wait.count                = static_cast<int>(wait_count);
+    constexpr int kBlock      = 256;
+    const std::int64_t blocks =
+        std::max<std::int64_t>(1, std::min<std::int64_t>((values + kBlock - 1) / kBlock, 4096));
+    tensor_parallel_counted_reduce_kernel<<<static_cast<unsigned>(blocks), kBlock, 0, stream>>>(
+        residual, set, values, own, wait);
+    check(cudaGetLastError(), "counted reduce launch");
+}
 
 void tensor_parallel_reduce(__nv_bfloat16* residual, const float* const* parts, std::size_t count,
                             std::int64_t values, cudaStream_t stream) {
@@ -72,9 +137,14 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
             }
         }
     }
-    transport_ = peer ? TensorParallelTransport::Peer : TensorParallelTransport::StagedHost;
+    const char* mode = std::getenv("NINFER_TP_EXCHANGE");
+    const bool flags = peer && mode != nullptr && std::string(mode) == "flags";
+    transport_ = flags  ? TensorParallelTransport::PeerFlags
+                 : peer ? TensorParallelTransport::Peer
+                        : TensorParallelTransport::StagedHost;
     std::fprintf(stderr, "tensor-parallel exchange: %zu ranks, %s transport, %zu-byte slots\n",
-                 context.size(), peer ? "peer-read" : "staged-host", slot_bytes_);
+                 context.size(), flags ? "peer-flags" : peer ? "peer-read" : "staged-host",
+                 slot_bytes_);
     ranks_.resize(context.size());
     try {
         for (std::size_t r = 0; r < ranks_.size(); ++r) {
@@ -96,6 +166,12 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
                 check(cudaEventCreateWithFlags(&rank.published[slot], cudaEventDisableTiming),
                       "cudaEventCreate");
             }
+            if (transport_ == TensorParallelTransport::PeerFlags) {
+                check(cudaMalloc(reinterpret_cast<void**>(&rank.counter), sizeof(unsigned int)),
+                      "cudaMalloc counter");
+                check(cudaMemset(rank.counter, 0, sizeof(unsigned int)), "counter reset");
+                check(cudaDeviceSynchronize(), "counter reset sync");
+            }
         }
     } catch (...) {
         release();
@@ -116,6 +192,8 @@ void TensorParallelExchange::release() noexcept {
             rank.device_slot[slot] = nullptr;
             rank.host_slot[slot]   = nullptr;
         }
+        if (rank.counter != nullptr) { (void)cudaFree(rank.counter); }
+        rank.counter = nullptr;
     }
     ranks_.clear();
 }
@@ -145,6 +223,10 @@ void TensorParallelExchange::publish(std::size_t rank, std::size_t slot, std::si
                               cudaMemcpyDeviceToHost, stream),
               "publish copy");
     }
+    if (transport_ == TensorParallelTransport::PeerFlags) {
+        detail::tensor_parallel_publish_counter(self.counter, stream);
+        return;
+    }
     check(cudaEventRecord(self.published[slot], stream), "publish fence");
 }
 
@@ -166,6 +248,18 @@ void TensorParallelExchange::reduce(std::size_t rank, std::size_t slot, __nv_bfl
     if (local_only) {
         for (std::size_t r = 0; r < contributors; ++r) { parts[r] = ranks_[rank].device_slot[slot]; }
         detail::tensor_parallel_reduce(residual, parts.data(), contributors, count, stream);
+        return;
+    }
+    if (transport_ == TensorParallelTransport::PeerFlags) {
+        std::array<const unsigned int*, kMaxRanks> waits{};
+        std::size_t wait_count = 0;
+        for (std::size_t r = 0; r < ranks_.size(); ++r) {
+            parts[r] = ranks_[r].device_slot[slot];
+            if (r != rank) { waits[wait_count++] = ranks_[r].counter; }
+        }
+        detail::tensor_parallel_counted_reduce(residual, parts.data(), contributors, count,
+                                               ranks_[rank].counter, waits.data(), wait_count,
+                                               stream);
         return;
     }
     for (std::size_t r = 0; r < ranks_.size(); ++r) {

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -156,6 +157,17 @@ void TensorParallelExchange::reduce(std::size_t rank, std::size_t slot, __nv_bfl
     }
     std::array<const float*, kMaxRanks> parts{};
     DeviceBinding bind(ranks_[rank].device);
+    // Diagnostic only (wrong output): NINFER_TP_DIAG_LOCAL_REDUCE=1 sums the rank's own partial
+    // in place of every other's, with no wait on another rank, to time a pass without its exchange.
+    static const bool local_only = [] {
+        const char* value = std::getenv("NINFER_TP_DIAG_LOCAL_REDUCE");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (local_only) {
+        for (std::size_t r = 0; r < contributors; ++r) { parts[r] = ranks_[rank].device_slot[slot]; }
+        detail::tensor_parallel_reduce(residual, parts.data(), contributors, count, stream);
+        return;
+    }
     for (std::size_t r = 0; r < ranks_.size(); ++r) {
         if (r == rank) {
             parts[r] = ranks_[r].device_slot[slot];

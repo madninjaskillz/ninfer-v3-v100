@@ -66,7 +66,12 @@ Fp8WeightGeometry validate_fp8_weight(const Weight& weight, const char* operatio
     }
 
     const auto* payload = static_cast<const std::byte*>(weight.payload);
-    if (weight.qdata != payload || weight.scales != payload + geometry.scale_plane_offset) {
+    // A row prefix of a larger matrix (a tensor-parallel head share) keeps its parent's scale
+    // plane, which starts after the parent's codes rather than after its own.
+    const auto* scales = static_cast<const std::byte*>(weight.scales);
+    if (weight.qdata != payload || scales < payload + geometry.scale_plane_offset ||
+        static_cast<std::uint64_t>(scales - payload) + geometry.scale_plane_bytes >
+            weight.payload_bytes) {
         throw std::invalid_argument(std::string(operation) + ": invalid FP8 plane geometry");
     }
     return geometry;

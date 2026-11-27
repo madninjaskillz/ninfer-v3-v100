@@ -178,8 +178,9 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         if (!out->weights.proposal && !head_shares.shares.empty() &&
             out->weights.mtp->output_head == out->weights.text.output_head) {
             auto& drafts  = out->weights.mtp->output_head_shares;
-            drafts.shares = head_shares.shares;
-            drafts.rows   = head_shares.rows;
+            drafts.shares      = head_shares.shares;
+            drafts.rows        = head_shares.rows;
+            drafts.first_whole = head_shares.first_whole;
             for (const WeightId share : drafts.shares) {
                 drafts.uses.push_back(bindings.use(share, "mtp/final_hidden"));
             }

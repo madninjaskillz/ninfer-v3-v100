@@ -337,7 +337,8 @@ std::vector<Range> ffn_parts(std::uint64_t intermediate, std::size_t ranks,
 // units, the last share taking any remainder; each is bound as a piece on its rank.
 HeadShareWeights bind_head_shares(Bindings& b, const std::string& name, std::uint64_t count,
                                   std::uint64_t columns, const std::vector<std::string>& inputs,
-                                  const LoadOptions& options) {
+                                  const LoadOptions& options,
+                                  std::optional<WeightId> whole = std::nullopt) {
     constexpr std::uint64_t kUnit = 256;
     const std::size_t ranks       = options.ranks;
     const std::uint64_t units     = count / kUnit;
@@ -359,6 +360,11 @@ HeadShareWeights bind_head_shares(Bindings& b, const std::string& name, std::uin
         begin = end;
     }
     for (std::size_t rank = 0; rank < ranks; ++rank) {
+        if (rank == 0 && whole) {
+            out.shares.push_back(*whole);
+            out.first_whole = true;
+            continue;
+        }
         out.shares.push_back(b.piece(name, {count, columns}, inputs, {}, rank,
                                      rows({out.rows[rank], out.rows[rank + 1]})));
     }
@@ -422,19 +428,33 @@ TextWeights bind_text(Bindings& b, const TextConfig& config, const LoadOptions& 
         (void)tensor_parallel_share(config, options.ranks);
         out.rank_layers.resize(options.ranks - 1);
     }
+    // Tensor parallelism keeps the embedding on rank 0, beside the whole output head the proposal
+    // head selects from, so rank 0 fills first and binds the KV capacity of every rank.
+    // NINFER_TP_EMBEDDING_HOST=1 moves the table to pinned host memory instead (mapped; a gather
+    // reads only the rows of its tokens), which leaves its 1.27 GB on the 27B to the KV cache.
+    const char* embedding_host = std::getenv("NINFER_TP_EMBEDDING_HOST");
+    const bool pinned_embedding =
+        options.tensor_parallel && embedding_host != nullptr && embedding_host[0] == '1';
     out.token_embedding =
-        b.parameter("text/token_embedding", {config.vocab_size, config.hidden_size});
+        b.parameter("text/token_embedding", {config.vocab_size, config.hidden_size}, {}, {},
+                    pinned_embedding ? artifact::Residency::Pinned : artifact::Residency::Device);
     std::vector<std::string> head_inputs{"text/final_hidden"};
     if (options.speculative != SpeculativeBackend::None && !options.proposal_enabled()) {
         head_inputs.push_back(std::string(options.speculative_component()) + "/final_hidden");
     }
+    out.output_head = b.parameter("text/output_head", {config.vocab_size, config.hidden_size},
+                                  head_inputs);
     if (options.tensor_parallel && !options.lm_head_q4 && !options.lm_head_q6 &&
         std::getenv("NINFER_TP_HEAD_WHOLE") == nullptr) {
-        out.output_head_shares = bind_head_shares(b, "text/output_head", config.vocab_size,
-                                                  config.hidden_size, head_inputs, options);
+        // Rank 0 keeps the whole head (the proposal head selects from it, and prefill samples
+        // through it), so its own share is a prefix of that storage, not a second copy: 0.70 GB
+        // of rank 0 on the 27B at a 0.55 split. NINFER_TP_HEAD_SHARE_COPY=1 binds the copy.
+        const bool copy = std::getenv("NINFER_TP_HEAD_SHARE_COPY") != nullptr;
+        out.output_head_shares =
+            bind_head_shares(b, "text/output_head", config.vocab_size, config.hidden_size,
+                             head_inputs, options,
+                             copy ? std::nullopt : std::optional<WeightId>(out.output_head));
     }
-    out.output_head = b.parameter("text/output_head", {config.vocab_size, config.hidden_size},
-                                  std::move(head_inputs));
     out.final_norm  = b.direct("text/final_norm", {config.hidden_size});
     out.layers.reserve(config.num_hidden_layers);
     for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {

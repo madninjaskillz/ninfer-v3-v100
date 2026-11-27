@@ -101,7 +101,29 @@ public:
             out.shares.push_back(w.uses.empty() ? head(w.shares[rank]) : head(w.uses[rank]));
         }
         out.rows.assign(w.rows.begin(), w.rows.end());
+        if (w.first_whole && !out.shares.empty()) {
+            out.shares[0] = head_prefix(out.shares[0], out.rows.at(1));
+        }
         return out;
+    }
+
+    // The first `rows` rows of a whole row-scaled FP8 head. Its codes are row-major, or Volta's
+    // [N/32 tile][K/128][slice][lane] prepack, which is tile-major, so a prefix of whole tiles is
+    // a prefix of the code plane; the BF16 row scales are one contiguous plane after it.
+    static LinearParameters head_prefix(LinearParameters whole, std::int64_t rows) {
+        Weight& w = whole.weight;
+        if (w.qtype != QType::FP8_E4M3FN_ROW_BF16 ||
+            (w.layout != QuantLayout::RowScale && w.layout != QuantLayout::VoltaQpnPrepacked) ||
+            rows <= 0 || rows > w.n || rows % 32 != 0) {
+            throw std::invalid_argument(
+                "a divided head reads rank 0's rows from the whole head only for a row-scaled "
+                "FP8 head; set NINFER_TP_HEAD_SHARE_COPY=1 for this one");
+        }
+        const auto n = static_cast<std::int32_t>(rows);
+        w.n = w.shape[0] = w.padded_shape[0] = n;
+        w.scale_ne[0]                        = n;
+        w.scale_nb[1] = w.scale_nb[2] = w.scale_nb[3] = static_cast<std::int64_t>(n) * 2;
+        return whole;
     }
 
     LinearParameters head(WeightId id) const {

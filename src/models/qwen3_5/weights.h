@@ -99,6 +99,9 @@ struct HeadShareWeights {
     std::vector<WeightId> shares;
     std::vector<WeightUseId> uses;
     std::vector<std::uint64_t> rows;
+    // shares[0] is the whole head, which rank 0 holds anyway: rank 0 projects its first rows[1]
+    // rows of it (they are a prefix of its storage) rather than holding a copy of them.
+    bool first_whole = false;
 };
 
 struct TextWeights {

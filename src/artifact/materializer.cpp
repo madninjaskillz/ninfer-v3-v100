@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <span>
 #include <stdexcept>
@@ -247,7 +248,10 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
             auto pass = std::find_if(passes.begin(), passes.end(), [&](const auto& candidate) {
                 return candidate.back().file != range.file || candidate.back().end <= range.begin;
             });
-            if (pass == passes.end()) { pass = passes.insert(passes.end(), {}); }
+            if (pass == passes.end()) {
+                passes.emplace_back();
+                pass = std::prev(passes.end());
+            }
             pass->push_back(range);
         }
         for (auto& ranges : passes) {

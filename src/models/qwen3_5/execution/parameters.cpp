@@ -94,6 +94,16 @@ public:
         return out;
     }
 
+    // Each rank's rows of a divided head, read as the whole head is: through the Uses.
+    HeadShares head_shares(const HeadShareWeights& w) const {
+        HeadShares out;
+        for (std::size_t rank = 0; rank < w.uses.size(); ++rank) {
+            out.shares.push_back(head(w.uses[rank]));
+        }
+        out.rows.assign(w.rows.begin(), w.rows.end());
+        return out;
+    }
+
     LinearParameters head(WeightId id) const {
         LinearParameters out = rotated_linear(id);
         integer_route(out, {QType::T2_G128_FP16}, out.weight.n, 5120);
@@ -283,6 +293,7 @@ public:
         out.output      = linear(a.output);
         out.ffn         = ffn(w.layer);
         out.output_head = head(w.output_head_use);
+        out.output_head_shares = head_shares(w.output_head_shares);
         return out;
     }
 
@@ -400,7 +411,8 @@ Parameters::Parameters(const Model& source) : model(source) {
     const Prepare prepare(model);
     const auto& w        = model.weights();
     text.token_embedding = native_weight(model.weight(w.text.token_embedding).view);
-    text.output_head     = prepare.head(w.text.output_head_use);
+    text.output_head        = prepare.head(w.text.output_head_use);
+    text.output_head_shares = prepare.head_shares(w.text.output_head_shares);
     if (text.token_embedding.qtype == QType::T2_G128_FP16) {
         // A ternary checkpoint stores its token table rotated by the same hidden-width signs as
         // every 5120-wide input, the output head's among them; the table has no Use of its own.

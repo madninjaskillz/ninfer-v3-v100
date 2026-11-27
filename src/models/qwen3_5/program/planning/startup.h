@@ -209,6 +209,10 @@ replay_record_width(SpeculativeBackend backend, std::uint32_t verify_drafts, boo
                                        (max_verify_drafts(plan.round_shapes) + 1U));
 }
 
+// One slot of a divided head's link from a rank to rank 0: the widest rank's rows of the widest
+// head, as BF16 logits, at every lane's verification columns. 0 when no head is divided.
+[[nodiscard]] std::size_t divided_head_link_bytes(const SequencePlanImpl& plan);
+
 // How many of the masked draft's feature layers pipeline stage `stage` owns. Zero for stage 0, which
 // captures straight into rank 0's buffers, and for a Program without a masked draft.
 [[nodiscard]] std::size_t stage_feature_layer_count(const SequencePlanImpl& plan,

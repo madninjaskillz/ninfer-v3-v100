@@ -167,9 +167,23 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     }
     out->weights.text.output_head_use =
         bindings.use(out->weights.text.output_head, "text/final_hidden");
+    auto& head_shares = out->weights.text.output_head_shares;
+    for (const WeightId share : head_shares.shares) {
+        head_shares.uses.push_back(bindings.use(share, "text/final_hidden"));
+    }
     if (out->weights.mtp) {
         out->weights.mtp->output_head_use =
             bindings.use(out->weights.mtp->output_head, "mtp/final_hidden");
+        // Drafts without a proposal head project the output head's shares through MTP's input.
+        if (!out->weights.proposal && !head_shares.shares.empty() &&
+            out->weights.mtp->output_head == out->weights.text.output_head) {
+            auto& drafts  = out->weights.mtp->output_head_shares;
+            drafts.shares = head_shares.shares;
+            drafts.rows   = head_shares.rows;
+            for (const WeightId share : drafts.shares) {
+                drafts.uses.push_back(bindings.use(share, "mtp/final_hidden"));
+            }
+        }
     }
     if (out->weights.draft) {
         out->weights.draft->output_head_use =

@@ -350,6 +350,12 @@ private:
                            ops::CausalAttentionExecutionEnvelope envelope, bool final_chunk,
                            Tensor* final_hidden, Tensor* logits, Tensor* draft_token);
     void proposal_argmax(const Tensor& hidden, Tensor& logits, Tensor& proposal_tokens);
+    // Projects `hidden` [hidden, columns] through the vocabulary head `whole` into `logits`
+    // [rows, columns] (a column window of a wider buffer is fine). Under tensor parallelism with
+    // `shares` divided, every rank projects its own rows of the head instead and rank 0 gathers
+    // them into `logits`.
+    void project_head(const Tensor& hidden, const LinearParameters& whole,
+                      const HeadShares* shares, Tensor& logits);
 
     struct MultimodalPrefill {
         std::span<const int> token_ids;

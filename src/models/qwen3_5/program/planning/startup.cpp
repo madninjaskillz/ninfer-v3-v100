@@ -454,6 +454,21 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                             ops::linear_workspace_capacity_bytes(
                                 p.weight.qtype, p.weight.n, p.weight.k, p.policy, first, last)));
     };
+    // A divided head (tensor parallelism): every rank but 0 holds the hidden it receives and its
+    // rows, rank 0 one buffer of the widest rank's rows, each with its share's scratch. Every rank's
+    // scratch has rank 0's size, so one layout holds both.
+    const auto divided_head_scratch = [&](WorkspaceLayoutBuilder& layout,
+                                          const execution::HeadShares& head, int first, int last) {
+        if (!head.divided()) { return; }
+        std::int64_t widest = 0;
+        for (std::size_t rank = 0; rank < head.shares.size(); ++rank) {
+            widest = std::max(widest, head.rows[rank + 1] - head.rows[rank]);
+        }
+        auto scope = layout.scope();
+        matrix(layout, DType::BF16, dimension(config.hidden_size), last);
+        matrix(layout, DType::BF16, static_cast<std::int32_t>(widest), last);
+        for (const auto& share : head.shares) { linear_scratch(layout, share, first, last); }
+    };
     // A mixer's output projection (execution::linear_add): `prefill` sizes it for the prefill-phase
     // policy the call runs with (ops::prefill_phase_policy, whose cuBLAS gate is
     // kCublasPrefillNarrowMinTokens), decode and verify for the weight's own.
@@ -577,6 +592,9 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         }
         if (!plan.causal_scoring) {
             linear_scratch(layout, parameters.text.output_head, first, last);
+            if (phase != TextPhase::Prefill) {
+                divided_head_scratch(layout, parameters.text.output_head_shares, first, last);
+            }
         }
     };
     const auto target_body = [&](WorkspaceLayoutBuilder& layout, std::int32_t first,
@@ -608,6 +626,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             context_rows_scratch(layout, columns);
         } else {
             linear_scratch(layout, parameters.mtp->output_head, columns, columns);
+            divided_head_scratch(layout, parameters.mtp->output_head_shares, columns, columns);
         }
     };
     const auto mtp_stem = [&](WorkspaceLayoutBuilder& layout, std::int32_t tokens,
@@ -1439,6 +1458,21 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
 }
 
 } // namespace
+
+std::size_t divided_head_link_bytes(const SequencePlanImpl& plan) {
+    const auto& parameters = *plan.parameters;
+    std::size_t widest     = 0;
+    const auto widest_of   = [&](const execution::HeadShares& head) {
+        for (std::size_t rank = 1; rank < head.shares.size(); ++rank) {
+            widest = std::max(widest, static_cast<std::size_t>(head.rows[rank + 1] - head.rows[rank]) *
+                                          sizeof(std::uint16_t));
+        }
+    };
+    widest_of(parameters.text.output_head_shares);
+    if (parameters.mtp) { widest_of(parameters.mtp->output_head_shares); }
+    return widest * static_cast<std::size_t>(plan.max_concurrency) *
+           (max_verify_drafts(plan.round_shapes) + 1U);
+}
 
 std::size_t stage_feature_layer_count(const SequencePlanImpl& plan, std::size_t stage) {
     if (stage == 0 || !plan.features.masked_draft()) { return 0; }

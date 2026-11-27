@@ -77,6 +77,10 @@ struct StageRuntime {
         std::unique_ptr<TensorParallelExchange> exchange;
         // joined[r - 1] joins rank r's stream back into rank 0's at the end of a pass.
         std::vector<CudaCompletionEvent> joined;
+        // heads[r - 1] carries rank r's rows of a divided head's projection to rank 0, alternating
+        // slots per projection (`next_head_slot`); empty when no head is divided.
+        std::vector<StageLink> heads;
+        std::uint32_t next_head_slot = 0;
     };
     std::optional<TensorParallel> tensor_parallel;
 };

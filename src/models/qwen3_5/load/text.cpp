@@ -332,6 +332,39 @@ std::vector<Range> ffn_parts(std::uint64_t intermediate, std::size_t ranks,
     return out;
 }
 
+// Tensor parallelism: the rows of vocabulary head `name` ([count, columns], read through `inputs`)
+// each rank projects at decode, in proportion to the split (evenly without one) in whole 256-row
+// units, the last share taking any remainder; each is bound as a piece on its rank.
+HeadShareWeights bind_head_shares(Bindings& b, const std::string& name, std::uint64_t count,
+                                  std::uint64_t columns, const std::vector<std::string>& inputs,
+                                  const LoadOptions& options) {
+    constexpr std::uint64_t kUnit = 256;
+    const std::size_t ranks       = options.ranks;
+    const std::uint64_t units     = count / kUnit;
+    if (units < ranks) { throw std::invalid_argument("a vocabulary head is too small to divide"); }
+    double total = 0.0;
+    for (std::size_t r = 0; r < ranks; ++r) {
+        total += options.tensor_split.empty() ? 1.0 : options.tensor_split.at(r);
+    }
+    HeadShareWeights out;
+    out.rows.push_back(0);
+    double sum          = 0.0;
+    std::uint64_t begin = 0;
+    for (std::size_t r = 0; r < ranks; ++r) {
+        sum += options.tensor_split.empty() ? 1.0 : options.tensor_split.at(r);
+        std::uint64_t end =
+            r + 1 == ranks ? units : static_cast<std::uint64_t>(sum / total * units + 0.5);
+        end = std::clamp<std::uint64_t>(end, begin + 1, units - (ranks - 1 - r));
+        out.rows.push_back(r + 1 == ranks ? count : end * kUnit);
+        begin = end;
+    }
+    for (std::size_t rank = 0; rank < ranks; ++rank) {
+        out.shares.push_back(b.piece(name, {count, columns}, inputs, {}, rank,
+                                     rows({out.rows[rank], out.rows[rank + 1]})));
+    }
+    return out;
+}
+
 // Tensor parallelism: rank 0's share of a layer beside its whole attention, and every other
 // rank's share.
 BlockWeights bind_block_shares(Bindings& b, const TextConfig& config, const std::string& p,
@@ -394,6 +427,11 @@ TextWeights bind_text(Bindings& b, const TextConfig& config, const LoadOptions& 
     std::vector<std::string> head_inputs{"text/final_hidden"};
     if (options.speculative != SpeculativeBackend::None && !options.proposal_enabled()) {
         head_inputs.push_back(std::string(options.speculative_component()) + "/final_hidden");
+    }
+    if (options.tensor_parallel && !options.lm_head_q4 && !options.lm_head_q6 &&
+        std::getenv("NINFER_TP_HEAD_WHOLE") == nullptr) {
+        out.output_head_shares = bind_head_shares(b, "text/output_head", config.vocab_size,
+                                                  config.hidden_size, head_inputs, options);
     }
     out.output_head = b.parameter("text/output_head", {config.vocab_size, config.hidden_size},
                                   std::move(head_inputs));

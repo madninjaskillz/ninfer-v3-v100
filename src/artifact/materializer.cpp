@@ -231,14 +231,26 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
     // ranks. The ranks hold disjoint objects, so no payload is read twice. With one rank this is
     // the original single pass, on the original stream, with the original slot pool.
     for (std::size_t rank = 0; rank < rank_count; ++rank) {
-        auto& ranges = ranges_by_rank[rank];
-        if (ranges.empty()) { continue; }
+        auto& all = ranges_by_rank[rank];
+        if (all.empty()) { continue; }
         uploaded_any = true;
         const ScopedRank bound(device, rank);
         const cudaStream_t transfer_stream = device.transfer_stream_for_rank(rank);
-        std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) {
+        std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) {
             return std::tie(a.file, a.begin) < std::tie(b.file, b.begin);
         });
+        // Two objects of one rank may read the same stored bytes (a tensor-parallel rank 0 holds a
+        // whole head and its row share of it): such ranges go in separate passes, each of
+        // disjoint ranges.
+        std::vector<std::vector<CopyRange>> passes;
+        for (const auto& range : all) {
+            auto pass = std::find_if(passes.begin(), passes.end(), [&](const auto& candidate) {
+                return candidate.back().file != range.file || candidate.back().end <= range.begin;
+            });
+            if (pass == passes.end()) { pass = passes.insert(passes.end(), {}); }
+            pass->push_back(range);
+        }
+        for (auto& ranges : passes) {
         std::vector<ReadSpan> spans;
         std::uint64_t aligned_bytes = 0;
         for (std::size_t i = 0; i < ranges.size(); ++i) {
@@ -320,6 +332,7 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
         for (const auto& slot : slots) { slot->wait(); }
         completion.finish();
         if (next_range != ranges.size()) { throw ArtifactError("incomplete device upload"); }
+        }
     }
     if (!uploaded_any) {
         phase.complete(checked_add(progress_base, transcoded_bytes, "progress bytes"), total);

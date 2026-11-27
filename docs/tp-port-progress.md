@@ -162,9 +162,28 @@ Both lose ~5 ms per pass, so the cost is the spin-wait scheme on these cards, no
 transport; the event-ordered peer-read exchange stays the default. No nsys in the build image,
 so the cause is not profiled.
 
+Step 3, the split re-measured (build `merged-tp-41a96fdc8`, default exchange; runs s5, s6):
+
+| arm | plain 1 | MTP 1 | MTP 2 total | MTP 4 total |
+|---|---|---|---|---|
+| phase 2 (b1a6038ab, even) | 43.6 | 90.5 | 155 | 208 |
+| steps 1+2a, even | 45.7 | 90.9 / 91.0 | 157.7 | 205.5 |
+| steps 1+2a, 0.55/0.45 | 47.0 | 96.0 / 96.0 | 165.0 | 215.7 |
+| steps 1+2a, 0.6/0.4 | - | 88.6 | - | - |
+| steps 1+2a, 0.45/0.55 | - | 86.9 | - | - |
+
+0.55/0.45 text vs one card: plain rep0 parts at char 1491/1779, rep1 identical; MTP rep0 at
+1147/1792, rep1 at 404. With attention and the head divided, rank 0's FFN share can grow; plain
+decode, which does not depend on acceptance, gains 2.8% over even. Exchange-wait diagnostic on
+this build (`NINFER_TP_DIAG_LOCAL_REDUCE=1`, wrong output): 48.0 vs 45.7, so the waits now cost
+~1 ms per pass (was ~2.7 ms).
+
+Candidate: `merged-tp-41a96fdc8` with `--tensor-split 0.55,0.45` (all new paths default on; the
+flags exchanges and the proposal split are opt-in and off). `merged-tp-good` stays b1a6038ab.
+
 ## Resume
 
 Local clone: scratchpad `tp/`. Sync: `git push origin HEAD:refs/heads/tp-sync`, then in
-`src-tp`: `git merge --ff-only tp-sync`. Build and run: `tp-probe/build-run.sh <tag> [session
-script]` (it builds into `src-tp/build-tp`, installs into `builds/merged-tp-20261127`, offlines
-A and B, runs, and restores the live layout).
+`src-tp`: `git merge --ff-only tp-sync`. Phase 3: `tp-probe/build-lock.sh <session>` builds
+`src-tp/build-tp`, installs into `builds/merged-tp-<shortsha>` and runs the session under
+`flock gpu.lock`; sessions `p4-s*.sh` check the cards are free and use `p3-one.sh`.

@@ -95,7 +95,7 @@ void vector_object() {
 void ggml_blocks() {
     // Q8_0 [4, 256]: blocks of 32 values in 34 bytes; the test cells are bytes / 2 wide, so the
     // gather check runs on 2-byte multiples via a Q8_0 row of 8 blocks = 272 bytes = 68 cells.
-    const auto whole = stored(QType::GGUF_Q8_0, QuantLayout::GgufBlocks, {4, 256});
+    const auto whole = stored(QType::GGML_Q8_0, QuantLayout::GgmlBlocks, {4, 256});
     require(whole.code_bytes_per_row == 272, "a Q8_0 row of 256 values is 272 bytes");
     const ObjectSelection blocks{.row_begin = 1, .row_end = 3, .columns = {{32, 96}, {192, 256}}};
     const auto runs = selected_runs(whole, blocks);

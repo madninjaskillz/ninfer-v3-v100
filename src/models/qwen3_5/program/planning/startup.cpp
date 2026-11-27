@@ -501,15 +501,26 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                         plan.kv_layers.empty() ? std::vector<KvCacheStorage>{plan.kv_storage}
                                                : target_kv_storages(plan.kv_layers);
                     std::size_t attention_bytes = 0;
+                    // A tensor-parallel rank attending over its share of the heads plans that
+                    // share's routes as well.
+                    std::vector<std::int32_t> head_divisors{1};
+                    if (parameters.text.tensor_parallel() &&
+                        qwen3_5::tensor_parallel_divides_attention(
+                            config, parameters.text.rank_layers.size() + 1)) {
+                        head_divisors.push_back(
+                            static_cast<std::int32_t>(parameters.text.rank_layers.size() + 1));
+                    }
                     for (const KvCacheStorage storage : text_storages) {
-                        attention_bytes = std::max(
-                            attention_bytes,
-                            ops::causal_softmax_attention_workspace_capacity_bytes(
-                                {dimension(config.attention->head_dim),
-                                 dimension(config.attention->num_attention_heads),
-                                 dimension(config.attention->num_key_value_heads)},
-                                storage, envelope, batch_size, min_width, max_width,
-                                device_execution));
+                        for (const std::int32_t divisor : head_divisors) {
+                            attention_bytes = std::max(
+                                attention_bytes,
+                                ops::causal_softmax_attention_workspace_capacity_bytes(
+                                    {dimension(config.attention->head_dim),
+                                     dimension(config.attention->num_attention_heads) / divisor,
+                                     dimension(config.attention->num_key_value_heads) / divisor},
+                                    storage, envelope, batch_size, min_width, max_width,
+                                    device_execution));
+                        }
                     }
                     scratch(layout, attention_bytes);
                     add_scratch(layout, attention->output, first, last, prefill);

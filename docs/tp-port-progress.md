@@ -181,6 +181,27 @@ this build (`NINFER_TP_DIAG_LOCAL_REDUCE=1`, wrong output): 48.0 vs 45.7, so the
 Candidate: `merged-tp-41a96fdc8` with `--tensor-split 0.55,0.45` (all new paths default on; the
 flags exchanges and the proposal split are opt-in and off). `merged-tp-good` stays b1a6038ab.
 
+## Live build, rebuilding, opt-in flags (final, 2026-11-27)
+
+- Live (TP layout, set by the router session): `builds/merged-tp-41a96fdc8`, commit 41a96fdc8 on
+  `merged/tensor-parallel`, `--devices 1,0 --tensor-parallel --tensor-split 0.55,0.45 --spec mtp
+  --draft-tokens 3 --lm-head-draft`. Fallback: `builds/merged-tp-good` (b1a6038ab, even split).
+  Neither dir is to be overwritten.
+- Rebuild: sync `tp-sync` into `src-tp` (`git merge --ff-only tp-sync`), then
+  `tp-probe/build-tp.sh` (sm_70, `src-tp/build-tp`, CPU only); install the binary into a new
+  `builds/merged-tp-<shortsha>` (`tp-probe/build-lock.sh` does both, then runs a session under
+  `flock gpu.lock`). Tests: `tp-probe/build-tests.sh` (`build-tp-tests`), then
+  `NINFER_TEST_TENSOR_PARALLEL_ONLY=1 ./tests/ninfer_tests ninfer_qwen3_5_stages_real_test`.
+- Opt-in env flags (all off by default):
+  - `NINFER_TP_ATTENTION=rank0`: attention and its KV whole on rank 0 (phase-2 behaviour).
+  - `NINFER_TP_HEAD_WHOLE=1`: the output head whole on rank 0.
+  - `NINFER_TP_PROPOSAL_DIVIDE=1`: divide the proposal head (not cuttable on the 27B artifact).
+  - `NINFER_TP_EXCHANGE=flags|hostflags`: counter-ordered exchanges (correct, ~20% slower here).
+  - `NINFER_TP_DIAG_LOCAL_REDUCE=1`, `NINFER_TP_DIAG_SKIP_ATTENTION=1`: timing diagnostics,
+    wrong output.
+- Optimisation stopped here at the user's request. Not done: upstream peer-write exchange, MTP
+  layer FFN/attention split, removing the attention share's four row copies per layer.
+
 ## Resume
 
 Local clone: scratchpad `tp/`. Sync: `git push origin HEAD:refs/heads/tp-sync`, then in

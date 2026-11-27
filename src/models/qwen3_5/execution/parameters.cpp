@@ -220,7 +220,8 @@ public:
         return out;
     }
 
-    // A tensor-parallel rank's share of a layer. An attention layer's share has no mixer.
+    // A tensor-parallel rank's share of a layer. An attention layer's share has no mixer unless
+    // tensor parallelism divides the attention's KV heads.
     BlockParameters rank_block(const RankLayerWeights& w) const {
         BlockParameters out;
         out.input_norm          = tensor(w.input_norm);
@@ -240,6 +241,13 @@ public:
                 tensor(g.convolution),
                 tensor(g.norm),
                 rotated_linear(g.output)};
+        } else if (w.attention) {
+            const AttentionWeights& a = *w.attention;
+            out.mixer = AttentionParameters{
+                ops::prepare_attn_input_proj_weights(
+                    model_.rotated_input(a.query), model_.rotated_input(a.key),
+                    model_.rotated_input(a.gate), model_.rotated_input(a.value)),
+                tensor(a.query_norm), tensor(a.key_norm), rotated_linear(a.output)};
         }
         return out;
     }

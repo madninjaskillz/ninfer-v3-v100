@@ -16,6 +16,7 @@
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/execution/workspace.h"
 #include "core/device.h"
+#include "ops/kv_cache/d256_profile.h"
 #include "ninfer/ops/gated_delta_net.h"
 #include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/context_kv_materialize.h"
@@ -149,15 +150,26 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     LayoutBuilder& builder = builders.front();
 
     std::vector<std::size_t> attention_layer_rank;
+    std::uint32_t kv_parts = 1;
     std::vector<qwen3_5::StateImageShard> state_shards;
     if (ranks == 1) {
         state_shards.push_back({.rank = 0, .first_layer = 0, .layers = config.linear_attention_layers});
     } else if (parameters.text.tensor_parallel()) {
-        // Attention and its KV stay on rank 0; every rank holds its heads' share of every GDN
-        // layer's state.
-        for (std::size_t layer = 0; layer < parameters.text.layers.size(); ++layer) {
-            if (config.layer_types[layer] == MixerKind::FullAttention) {
-                attention_layer_rank.push_back(0);
+        // Every rank holds its heads' share of every GDN layer's state. Attention and its KV stay
+        // on rank 0, or every rank holds its KV heads' planes of every attention layer.
+        if (qwen3_5::tensor_parallel_divides_attention(config, ranks)) {
+            if (!ops::kv_cache_is_int8_family(plan.kv_storage) || !plan.kv_layers.empty()) {
+                throw std::invalid_argument(
+                    "--tensor-parallel divides the attention's KV heads only over an int8-family "
+                    "KV cache (--kv-dtype int8, rk8v4 or rk4v4) of one storage; set "
+                    "NINFER_TP_ATTENTION=rank0 to keep attention on the first device");
+            }
+            kv_parts = static_cast<std::uint32_t>(ranks);
+        } else {
+            for (std::size_t layer = 0; layer < parameters.text.layers.size(); ++layer) {
+                if (config.layer_types[layer] == MixerKind::FullAttention) {
+                    attention_layer_rank.push_back(0);
+                }
             }
         }
         for (std::size_t rank = 0; rank < ranks; ++rank) {
@@ -200,6 +212,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             .text_physical_page_groups = physical_pages,
             .mtp_physical_page_groups  = mtp_physical_pages,
             .text_layer_rank           = std::move(attention_layer_rank),
+            .text_kv_parts             = kv_parts,
         });
     qwen3_5::StateImageSpec state_image_spec{
         .linear =

@@ -17,7 +17,9 @@
 
 #include <cuda_bf16.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 
 namespace ninfer::ops {
@@ -87,6 +89,52 @@ void linear_fp32(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy pol
     bf16_to_fp32_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(projected.data), static_cast<float*>(out.data), count);
     CUDA_CHECK(cudaGetLastError());
+}
+
+void linear_rows(const Tensor& x, const Weight& w, std::span<Tensor* const> outputs,
+                 LinearPolicy policy, WorkspaceArena& workspace, cudaStream_t stream) {
+    std::int64_t rows = 0;
+    for (const Tensor* out : outputs) {
+        if (out == nullptr || out->dtype != DType::BF16 || out->ne[1] != x.ne[1] ||
+            !out->is_contiguous()) {
+            throw std::invalid_argument("linear_rows: expected BF16 [rows,T] outputs");
+        }
+        rows += out->ne[0];
+    }
+    if (x.dtype != DType::BF16 || x.ne[0] != w.k || rows != w.n || !x.is_contiguous()) {
+        throw std::invalid_argument("linear_rows: the outputs' rows do not cover the weight's");
+    }
+    auto scope       = workspace.scope();
+    Tensor projected = workspace.alloc(DType::BF16, {w.n, x.ne[1]}, 256);
+#ifdef NINFER_VOLTA_BUILD
+    // As linear_fp32: a QPN-prepacked weight past the QPN widths takes the CUTLASS GEMMs.
+    const std::int32_t t = x.ne[1];
+    const bool qpn =
+        w.qtype == QType::NVFP4
+            ? t <= detail::kNvfp4VoltaQpnMaxTokens && detail::nvfp4_volta_qpn_supported(w.n, w.k, t)
+            : t <= detail::kFp8VoltaQpnMaxTokens && detail::fp8_volta_qpn_supported(w.n, w.k, t);
+    if (detail::volta_dense_owns(w) && !qpn) {
+        if (w.qtype == QType::NVFP4) {
+            detail::nvfp4_cutlass_sm70_launch(x, w, projected, workspace, stream);
+        } else {
+            detail::fp8_cutlass_sm70_launch(x, w, projected, workspace, stream);
+        }
+    } else {
+        linear(x, w, projected, policy, workspace, stream);
+    }
+#else
+    linear(x, w, projected, policy, workspace, stream);
+#endif
+    const std::size_t pitch = static_cast<std::size_t>(w.n) * sizeof(__nv_bfloat16);
+    std::size_t offset      = 0;
+    for (Tensor* out : outputs) {
+        const std::size_t width = static_cast<std::size_t>(out->ne[0]) * sizeof(__nv_bfloat16);
+        CUDA_CHECK(cudaMemcpy2DAsync(out->data, width,
+                                     static_cast<const std::byte*>(projected.data) + offset, pitch,
+                                     width, static_cast<std::size_t>(x.ne[1]),
+                                     cudaMemcpyDeviceToDevice, stream));
+        offset += width;
+    }
 }
 
 } // namespace ninfer::ops

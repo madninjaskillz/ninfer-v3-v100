@@ -103,6 +103,17 @@ bool launch_fixed_pair(const Tensor& positions, int rotary_dim, float theta, Ten
                 return true;
             }
         }
+        // A tensor-parallel rank's half of the 27B, through the 27B's kernel form.
+        if (q.ne[1] == 12 && k.ne[1] == 2) {
+            if (axes == 1) {
+                launch_fixed<RopeKernelMode::Text1D, 12, 2>(positions, &q, &k, execution);
+                return true;
+            }
+            if (axes == 3) {
+                launch_fixed<RopeKernelMode::TextMrope, 12, 2>(positions, &q, &k, execution);
+                return true;
+            }
+        }
         if (q.ne[1] == 16 && k.ne[1] == 2) {
             if (axes == 1) {
                 launch_fixed<RopeKernelMode::Text1D, 16, 2>(positions, &q, &k, execution);
@@ -131,7 +142,8 @@ bool rope_pair_generic_route(const Tensor& positions, int rotary_dim, float thet
         return false;
     }
     if (rotary_dim == 64 && theta == 1.0e7F && (axes == 1 || axes == 3) &&
-        ((q.ne[1] == 24 && k.ne[1] == 4) || (q.ne[1] == 16 && k.ne[1] == 2))) {
+        ((q.ne[1] == 24 && k.ne[1] == 4) || (q.ne[1] == 16 && k.ne[1] == 2) ||
+         (q.ne[1] == 12 && k.ne[1] == 2))) {
         return false;
     }
     if (axes == 2 && rotary_dim == 72 && theta == 10'000.0F && q.ne[1] == 16 && k.ne[1] == 16) { return false; }

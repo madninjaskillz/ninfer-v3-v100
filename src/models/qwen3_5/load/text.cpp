@@ -128,6 +128,36 @@ GdnWeights bind_gdn_share(Bindings& b, const TextConfig& text, const std::string
     return out;
 }
 
+// A rank's share of an attention layer: its KV heads and the query heads that read them (query and
+// gate rows of those heads, key and value rows of its KV heads, one fused input object in the
+// stored order), and those heads' input columns of the output projection. The per-head-dim norms
+// are whole on every rank.
+AttentionWeights bind_attention_share(Bindings& b, const TextConfig& config, const std::string& p,
+                                      std::size_t rank, std::size_t ranks) {
+    const auto& a     = config.attention.value();
+    const auto h      = config.hidden_size;
+    const auto q      = a.query_width();
+    const auto k      = a.key_width();
+    const Range query = share(a.num_attention_heads, a.head_dim, rank, ranks);
+    const Range key   = share(a.num_key_value_heads, a.head_dim, rank, ranks);
+    const auto input  = std::vector<std::string>{p + "mixer_input"};
+    AttentionWeights out;
+    const std::vector<WeightId> qkgv = b.joint_rows({{p + "attention/query", {q, h}, input, query},
+                                                     {p + "attention/key", {k, h}, input, key},
+                                                     {p + "attention/gate", {q, h}, input, query},
+                                                     {p + "attention/value", {k, h}, input, key}},
+                                                    rank);
+    out.query      = qkgv[0];
+    out.key        = qkgv[1];
+    out.gate       = qkgv[2];
+    out.value      = qkgv[3];
+    out.query_norm = bind_replica(b, p + "attention/query_norm", {a.head_dim}, {}, QType::BF16, rank);
+    out.key_norm   = bind_replica(b, p + "attention/key_norm", {a.head_dim}, {}, QType::BF16, rank);
+    out.output     = b.piece(p + "attention/output", {h, q}, {p + "attention/gated_output"}, {},
+                             rank, columns({query}));
+    return out;
+}
+
 // A rank's share of a dense FFN: its intermediate rows of gate and up, and those input columns of
 // down.
 DenseWeights bind_dense_share(Bindings& b, std::uint64_t h, std::uint64_t intermediate,
@@ -315,8 +345,10 @@ BlockWeights bind_block_shares(Bindings& b, const TextConfig& config, const std:
     BlockWeights out;
     out.input_norm          = bind_norm_replica(b, p + "input_norm", config.hidden_size, 0);
     out.post_attention_norm = bind_norm_replica(b, p + "post_attention_norm", config.hidden_size, 0);
+    const bool divided_attention = tensor_parallel_divides_attention(config, ranks);
     if (mixer == MixerKind::FullAttention) {
-        out.mixer = bind_attention(b, config, p);
+        out.mixer = divided_attention ? bind_attention_share(b, config, p, 0, ranks)
+                                      : bind_attention(b, config, p);
     } else {
         out.mixer = bind_gdn_share(b, config, p, 0, ranks);
     }
@@ -336,6 +368,8 @@ BlockWeights bind_block_shares(Bindings& b, const TextConfig& config, const std:
             bind_norm_replica(b, p + "post_attention_norm", config.hidden_size, rank);
         if (mixer != MixerKind::FullAttention) {
             share.gdn = bind_gdn_share(b, config, p, rank, ranks);
+        } else if (divided_attention) {
+            share.attention = bind_attention_share(b, config, p, rank, ranks);
         }
         share.ffn =
             bind_dense_share(b, config.hidden_size, dense->intermediate_size, p, rank, parts[rank]);

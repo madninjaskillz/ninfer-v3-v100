@@ -40,10 +40,22 @@ constexpr float kExpectedScale              = 0.0625f;
 constexpr std::int32_t kMaximumVerifyTokens = 16;
 constexpr std::int32_t kMaximumBatchSize    = 8;
 
+// A tensor-parallel rank's half of the 27B (12 query heads over 2 KV heads): sm_70's INT8-family
+// small-T and flash prompt routes serve it.
+bool tensor_parallel_half(AttentionHeadGeometry geometry) {
+#if defined(NINFER_SM70)
+    return geometry.query_heads == 12 && geometry.kv_heads == 2;
+#else
+    (void)geometry;
+    return false;
+#endif
+}
+
 void require_causal_geometry(AttentionHeadGeometry geometry, const char* op) {
     if (!valid_attention_head_geometry(geometry) || geometry.head_dim != kHeadDim ||
         !((geometry.query_heads == 24 && geometry.kv_heads == 4) ||
-          (geometry.query_heads == 16 && geometry.kv_heads == 2))) {
+          (geometry.query_heads == 16 && geometry.kv_heads == 2) ||
+          tensor_parallel_half(geometry))) {
         throw std::invalid_argument(std::string(op) + ": unsupported head geometry");
     }
 }
@@ -311,7 +323,7 @@ constexpr std::array<std::uint32_t, 11> kH16PromptKeysInt8{128, 512,  512,  512,
 
 std::uint32_t int8_family_prompt_keys(std::int32_t q_heads, std::int32_t width,
                                       KvCacheStorage storage) {
-    if (width < 6 || width > kMaximumVerifyTokens) { return 0; }
+    if (width < 6 || width > kMaximumVerifyTokens || q_heads == 12) { return 0; }
     const bool rk4v4 = storage == KvCacheStorage::RotatedLloyd4KeyInt4Value;
     const auto& limits =
         q_heads == 24 ? (rk4v4 ? kH24PromptKeysRk4v4 : kH24PromptKeysInt8)
@@ -402,7 +414,7 @@ bool volta_flash_route_possible(std::int32_t q_heads, std::int32_t width, std::i
                                 KvCacheStorage cache_storage) {
     // The two geometries the launcher instantiates (geometry.cuh: CausalD256H24Kv4,
     // CausalD256H16Kv2), by query heads.
-    const bool supported_geometry = q_heads == 24 || q_heads == 16;
+    const bool supported_geometry = q_heads == 24 || q_heads == 16 || q_heads == 12;
     return supported_geometry && batch_size == 1 && cache_storage == KvCacheStorage::Int8Group64 &&
            width >= detail::kVoltaFlashMinimumWidth;
 }
@@ -420,7 +432,8 @@ template <class Allocator>
 VoltaFlashWorkspace allocate_volta_flash_workspace(Allocator& workspace, std::int32_t q_heads,
                                                    std::int32_t width,
                                                    CausalAttentionExecutionEnvelope envelope) {
-    const std::int32_t kv_heads = q_heads == 24 ? 4 : 2; // CausalD256H24Kv4 / CausalD256H16Kv2
+    // CausalD256H24Kv4 / CausalD256H16Kv2 / CausalD256H12Kv2
+    const std::int32_t kv_heads = q_heads == 24 ? 4 : 2;
     const auto visible          = static_cast<std::int32_t>(envelope.max_visible_keys);
     const std::int32_t n_kv =
         ((visible + detail::kVoltaFlashKeyPad - 1) / detail::kVoltaFlashKeyPad) *

@@ -147,8 +147,12 @@ struct Config {
 
 [[nodiscard]] Config parse_config(const artifact::Directory& directory, const LoadOptions& options);
 // Tensor parallelism: the share of the text model one of `ranks` ranks runs. The GDN key and value
-// heads and the dense FFN's intermediate rows are divided by `ranks`; attention and every other
-// width stay whole. Throws std::invalid_argument unless they divide and the FFN is dense.
+// heads and the dense FFN's intermediate rows are divided by `ranks`, and the attention heads when
+// tensor_parallel_divides_attention; every other width stays whole. Throws std::invalid_argument unless they divide and the FFN is dense.
 [[nodiscard]] TextConfig tensor_parallel_share(const TextConfig& text, std::size_t ranks);
+// Whether tensor parallelism over `ranks` also divides the attention's KV heads, with the query
+// heads that read them and their KV cache planes (the share then has 1/ranks of both). Otherwise
+// attention runs whole on rank 0. NINFER_TP_ATTENTION=rank0 forces the latter.
+[[nodiscard]] bool tensor_parallel_divides_attention(const TextConfig& text, std::size_t ranks);
 
 } // namespace ninfer::models::qwen3_5

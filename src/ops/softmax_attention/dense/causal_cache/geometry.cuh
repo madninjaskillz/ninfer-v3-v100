@@ -24,5 +24,8 @@ struct CausalAttentionGeometry : AttentionHeadMapping<QHeadsValue, KVHeadsValue>
 // For the 27B, caps of 82, 123 and 164 were each slower than 41 somewhere in 32K..128K.
 using CausalD256H24Kv4 = CausalAttentionGeometry<24, 4, 1, 41>;
 using CausalD256H16Kv2 = CausalAttentionGeometry<16, 2, 2, 41>;
+// A tensor-parallel rank's half of the 27B (two KV heads with their twelve query heads): the 27B's
+// group of six, and the 35B's split scale for its two KV heads.
+using CausalD256H12Kv2 = CausalAttentionGeometry<12, 2, 2, 41>;
 
 } // namespace ninfer::ops

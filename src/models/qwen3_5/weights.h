@@ -88,6 +88,8 @@ struct BlockWeights {
 struct RankLayerWeights {
     WeightId input_norm, post_attention_norm;
     std::optional<GdnWeights> gdn;
+    // Its share of an attention layer, when tensor parallelism divides the KV heads.
+    std::optional<AttentionWeights> attention;
     DenseWeights ffn;
 };
 

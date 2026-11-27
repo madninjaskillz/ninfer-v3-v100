@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace ninfer::ops {
 
@@ -298,5 +299,10 @@ void linear_columnwise(const Tensor& x, const Weight& w, Tensor& out, LinearPoli
 /// tensor-parallel rank's partial of a row-split projection, which the exchange adds.
 void linear_fp32(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                  WorkspaceArena& workspace, cudaStream_t stream);
+// linear() split by rows into BF16 outputs: outputs[0] takes the weight's first rows, outputs[1]
+// the next, and so on (their rows must sum to the weight's). A tensor-parallel rank's share of a
+// fused input projection whose shape no fused kernel instantiates.
+void linear_rows(const Tensor& x, const Weight& w, std::span<Tensor* const> outputs,
+                 LinearPolicy policy, WorkspaceArena& workspace, cudaStream_t stream);
 
 } // namespace ninfer::ops

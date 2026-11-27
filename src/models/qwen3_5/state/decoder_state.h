@@ -29,6 +29,9 @@ struct DecoderStateSpec {
     // The rank holding each full-attention layer's KV planes; empty puts every layer on rank 0. The
     // MTP cache always lives on rank 0.
     std::vector<std::size_t> text_layer_rank;
+    // Tensor parallelism dividing the attention: every full-attention layer's KV heads split into
+    // this many equal parts, part r on rank r (text_layer_rank must then be empty). 1: whole.
+    std::uint32_t text_kv_parts = 1;
 };
 
 struct PagedKVCacheLayout {
@@ -36,6 +39,9 @@ struct PagedKVCacheLayout {
     // One copy of the block tables per rank that runs attention layers of this cache.
     std::vector<KVExecutionTableLayout> execution_tables;
     std::uint32_t layers      = 0;
+    // Each layer's KV heads in `parts` equal parts, part r's planes on rank r; `kv_heads` is a
+    // part's.
+    std::uint32_t parts       = 1;
     std::uint32_t max_context = 0;
     std::int32_t kv_heads     = 0;
     std::int32_t head_dim     = 0;
@@ -94,20 +100,26 @@ public:
 
     [[nodiscard]] PagedKVCacheView execution_view(const KVExecutionRowLease& row) const;
 
-    [[nodiscard]] PagedKVBatchLayerView batch_layer_view(std::uint32_t layer) const;
-    // The rank holding this layer's KV planes, which is also the rank whose block table it reads.
-    [[nodiscard]] std::size_t layer_rank(std::uint32_t layer) const;
+    // `part` names a tensor-parallel rank's share of the layer's KV heads (parts() of them).
+    [[nodiscard]] PagedKVBatchLayerView batch_layer_view(std::uint32_t layer,
+                                                         std::uint32_t part = 0) const;
+    // The rank holding this layer's (part's) KV planes, which is also the rank whose block table it
+    // reads.
+    [[nodiscard]] std::size_t layer_rank(std::uint32_t layer, std::uint32_t part = 0) const;
+    [[nodiscard]] std::uint32_t parts() const noexcept { return parts_; }
     // The storage one layer's planes hold.
     [[nodiscard]] KvCacheStorage layer_storage(std::uint32_t layer) const;
 
 private:
     friend class PagedKVCacheView;
-    [[nodiscard]] PagedKVLayerView layer_view(std::uint32_t layer,
-                                              const KVExecutionRowHandle* row) const;
+    [[nodiscard]] PagedKVLayerView layer_view(std::uint32_t layer, const KVExecutionRowHandle* row,
+                                              std::uint32_t part = 0) const;
+    [[nodiscard]] std::size_t plane_base(std::uint32_t layer, std::uint32_t part) const;
 
     DeviceKVPagePool pages_;
     KVExecutionTablePool execution_tables_;
     std::uint32_t layers_      = 0;
+    std::uint32_t parts_       = 1;
     std::uint32_t max_context_ = 0;
     std::int32_t kv_heads_     = 0;
     std::int32_t head_dim_     = 0;

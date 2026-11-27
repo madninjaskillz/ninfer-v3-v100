@@ -124,7 +124,8 @@ std::int32_t causal_attention_split_capacity(std::int32_t q_heads, std::int32_t 
                                              KvCacheStorage cache_storage,
                                              CausalAttentionExecutionEnvelope envelope,
                                              std::int32_t batch_size) {
-    if (tokens < 1 || tokens > (q_heads == 24 ? 8 : 6) || envelope.min_visible_keys == 0 ||
+    if (tokens < 1 || tokens > (q_heads == 24 ? 8 : q_heads == 12 ? 2 : 6) ||
+        envelope.min_visible_keys == 0 ||
         envelope.min_visible_keys > envelope.max_visible_keys) {
         throw std::invalid_argument("causal_softmax_attention split capacity: invalid profile");
     }
@@ -153,6 +154,9 @@ std::int32_t causal_attention_split_capacity(std::int32_t q_heads, std::int32_t 
     if (q_heads == CausalD256H16Kv2::QHeads) {
         return causal_small_t_launch_capacity<CausalD256H16Kv2>(envelope, tokens, cache_storage);
     }
+    if (q_heads == CausalD256H12Kv2::QHeads) {
+        return causal_small_t_launch_capacity<CausalD256H12Kv2>(envelope, tokens, cache_storage);
+    }
     throw std::invalid_argument(
         "causal_softmax_attention split capacity: unsupported head geometry");
 }
@@ -180,10 +184,14 @@ void causal_attention_small_t_launch_for(const Tensor& q, bool append_input, con
     static constexpr SmallTI8SliceFn kG16Slices[] = {
         causal_small_t_i8_g16_t1, causal_small_t_i8_g16_t2, causal_small_t_i8_g16_t3,
         causal_small_t_i8_g16_t4, causal_small_t_i8_g16_t5, causal_small_t_i8_g16_t6};
-    constexpr int kMaxTokens = Geometry::QHeads == 24 ? 8 : 6;
+    static constexpr SmallTI8SliceFn kG12Slices[] = {causal_small_t_i8_g12_t1,
+                                                     causal_small_t_i8_g12_t2};
+    constexpr int kMaxTokens = Geometry::QHeads == 24 ? 8 : Geometry::QHeads == 12 ? 2 : 6;
     const SmallTI8SliceFn* slices;
     if constexpr (Geometry::QHeads == 24) {
         slices = kG24Slices;
+    } else if constexpr (Geometry::QHeads == 12) {
+        slices = kG12Slices;
     } else {
         slices = kG16Slices;
     }
@@ -285,6 +293,12 @@ void causal_attention_small_t_launch(
             partial_m, partial_l, out, stream);
         return;
     }
+    if (q.ne[1] == CausalD256H12Kv2::QHeads) {
+        causal_attention_small_t_launch_for<CausalD256H12Kv2>(
+            q, true, k.data, v.data, pos, scale, cache, invocation, envelope, partial_acc,
+            partial_m, partial_l, out, stream);
+        return;
+    }
     causal_attention_small_t_launch_for<CausalD256H16Kv2>(q, true, k.data, v.data, pos, scale,
                                                           cache, invocation, envelope, partial_acc,
                                                           partial_m, partial_l, out, stream);
@@ -321,6 +335,12 @@ void causal_attention_cached_small_t_launch(const Tensor& q, const Tensor& pos, 
     const PagedKVBatchLayerView batch_cache = single_row_paged_kv_batch_view(cache);
     if (q.ne[1] == CausalD256H24Kv4::QHeads) {
         causal_attention_small_t_launch_for<CausalD256H24Kv4>(
+            q, false, nullptr, nullptr, pos, scale, batch_cache, invocation, envelope,
+            partial_acc, partial_m, partial_l, out, stream);
+        return;
+    }
+    if (q.ne[1] == CausalD256H12Kv2::QHeads) {
+        causal_attention_small_t_launch_for<CausalD256H12Kv2>(
             q, false, nullptr, nullptr, pos, scale, batch_cache, invocation, envelope,
             partial_acc, partial_m, partial_l, out, stream);
         return;

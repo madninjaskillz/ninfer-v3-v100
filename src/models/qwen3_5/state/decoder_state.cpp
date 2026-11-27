@@ -20,7 +20,12 @@ PagedKVCacheLayout plan_cache(std::span<LayoutBuilder* const> builders,
                               std::span<const std::size_t> layer_rank, std::uint32_t layers,
                               std::uint32_t capacity, std::int32_t kv_heads, std::int32_t head_dim,
                               KvCacheStorage storage, std::span<const KvCacheStorage> layer_storage,
-                              std::int32_t table_rows, std::uint32_t physical_page_groups) {
+                              std::int32_t table_rows, std::uint32_t physical_page_groups,
+                              std::uint32_t parts = 1) {
+    if (parts == 0 || kv_heads % static_cast<std::int32_t>(parts) != 0 ||
+        (parts > 1 && (!layer_rank.empty() || builders.size() < parts))) {
+        throw std::invalid_argument("Paged KV parts do not divide the KV heads over the ranks");
+    }
     if (layers == 0 ||
         layers > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ||
         kv_heads <= 0 || head_dim <= 0 || table_rows <= 0) {
@@ -55,37 +60,44 @@ PagedKVCacheLayout plan_cache(std::span<LayoutBuilder* const> builders,
     if (!layer_rank.empty() && layer_rank.size() != layers) {
         throw std::invalid_argument("Paged KV layer rank map does not cover every layer");
     }
-    const auto rank_of = [&](std::uint32_t layer) {
-        return layer_rank.empty() ? std::size_t{0} : layer_rank[layer];
+    const auto rank_of = [&](std::uint32_t layer, std::uint32_t part) {
+        return parts > 1 ? std::size_t{part}
+                         : (layer_rank.empty() ? std::size_t{0} : layer_rank[layer]);
     };
+    const std::int32_t part_heads = kv_heads / static_cast<std::int32_t>(parts);
 
     KVPageGeometry geometry;
     std::vector<std::size_t> plane_rank;
     const std::size_t planes_per_layer = scaled ? 4ULL : 2ULL;
-    geometry.planes.reserve(static_cast<std::size_t>(layers) * planes_per_layer);
-    plane_rank.reserve(static_cast<std::size_t>(layers) * planes_per_layer);
+    geometry.planes.reserve(static_cast<std::size_t>(layers) * parts * planes_per_layer);
+    plane_rank.reserve(static_cast<std::size_t>(layers) * parts * planes_per_layer);
+    // Layer-major, then part: a layer's planes stay contiguous in the pool's plane order.
     for (std::uint32_t layer = 0; layer < layers; ++layer) {
         const ops::D256KVCacheProfile profile = ops::d256_kv_cache_profile(storage_of(layer));
-        geometry.planes.push_back(
-            {profile.key_code_dtype, profile.key_leading_extent, kv_heads, 256});
-        geometry.planes.push_back(
-            {profile.value_code_dtype, profile.value_leading_extent, kv_heads, 256});
-        if (scaled) {
+        for (std::uint32_t part = 0; part < parts; ++part) {
             geometry.planes.push_back(
-                {profile.key_scale_dtype, profile.scale_leading_extent, kv_heads, 256});
+                {profile.key_code_dtype, profile.key_leading_extent, part_heads, 256});
             geometry.planes.push_back(
-                {profile.value_scale_dtype, profile.value_scale_leading_extent, kv_heads, 256});
+                {profile.value_code_dtype, profile.value_leading_extent, part_heads, 256});
+            if (scaled) {
+                geometry.planes.push_back(
+                    {profile.key_scale_dtype, profile.scale_leading_extent, part_heads, 256});
+                geometry.planes.push_back({profile.value_scale_dtype,
+                                           profile.value_scale_leading_extent, part_heads, 256});
+            }
+            plane_rank.insert(plane_rank.end(), planes_per_layer, rank_of(layer, part));
         }
-        plane_rank.insert(plane_rank.end(), planes_per_layer, rank_of(layer));
     }
 
     // A block-table copy on every rank that runs attention layers of this cache, and always on
     // rank 0, which is where callers that address the tables directly look.
     std::vector<std::size_t> table_ranks{0};
     for (std::uint32_t layer = 0; layer < layers; ++layer) {
-        const std::size_t rank = rank_of(layer);
-        if (std::find(table_ranks.begin(), table_ranks.end(), rank) == table_ranks.end()) {
-            table_ranks.push_back(rank);
+        for (std::uint32_t part = 0; part < parts; ++part) {
+            const std::size_t rank = rank_of(layer, part);
+            if (std::find(table_ranks.begin(), table_ranks.end(), rank) == table_ranks.end()) {
+                table_ranks.push_back(rank);
+            }
         }
     }
     std::sort(table_ranks.begin(), table_ranks.end());
@@ -97,8 +109,9 @@ PagedKVCacheLayout plan_cache(std::span<LayoutBuilder* const> builders,
                                  .geometry         = std::move(geometry)}),
         .execution_tables = {},
         .layers         = layers,
+        .parts          = parts,
         .max_context    = capacity,
-        .kv_heads       = kv_heads,
+        .kv_heads       = part_heads,
         .head_dim       = head_dim,
         .storage        = storage,
         .layer_storage  = std::vector<KvCacheStorage>(layer_storage.begin(), layer_storage.end()),
@@ -128,7 +141,7 @@ DecoderStateLayout plan_decoder_state(std::span<LayoutBuilder* const> builders,
     layout.text_kv = plan_cache(builders, spec.text_layer_rank, spec.full_attention_layers,
                                 spec.capacity, spec.kv_heads, spec.attention_head_dim,
                                 spec.kv_storage, spec.text_layer_storage, spec.kv_table_rows,
-                                spec.text_physical_page_groups);
+                                spec.text_physical_page_groups, spec.text_kv_parts);
     if (spec.enable_mtp) {
         layout.mtp_kv = plan_cache(builders.first(1), {}, spec.mtp_layers, spec.capacity,
                                    spec.kv_heads, spec.attention_head_dim, spec.kv_storage, {},
@@ -142,7 +155,7 @@ PagedKVCache::PagedKVCache(DeviceSpan backing, const PagedKVCacheLayout& layout)
 
 PagedKVCache::PagedKVCache(std::span<const DeviceSpan> backings, const PagedKVCacheLayout& layout)
     : pages_(backings, layout.pages), execution_tables_(backings, layout.execution_tables, pages_),
-      layers_(layout.layers), max_context_(layout.max_context), kv_heads_(layout.kv_heads),
+      layers_(layout.layers), parts_(layout.parts), max_context_(layout.max_context), kv_heads_(layout.kv_heads),
       head_dim_(layout.head_dim), storage_(layout.storage), layer_storage_(layout.layer_storage) {}
 
 PagedKVCacheView::PagedKVCacheView(const PagedKVCache& cache, KVExecutionRowHandle row) noexcept
@@ -164,23 +177,27 @@ PagedKVCacheView PagedKVCache::execution_view(const KVExecutionRowLease& row) co
     return PagedKVCacheView(*this, row.handle());
 }
 
-std::size_t PagedKVCache::layer_rank(std::uint32_t layer) const {
-    if (layer >= layers_) { throw std::out_of_range("Paged KV layer is out of range"); }
+std::size_t PagedKVCache::plane_base(std::uint32_t layer, std::uint32_t part) const {
+    if (layer >= layers_ || part >= parts_) {
+        throw std::out_of_range("Paged KV layer or part is out of range");
+    }
     const bool scaled        = ops::d256_kv_cache_profile(storage_).quant_group != 0;
     const std::size_t stride = scaled ? 4ULL : 2ULL;
-    return pages_.plane_rank(static_cast<std::size_t>(layer) * stride);
+    return (static_cast<std::size_t>(layer) * parts_ + part) * stride;
 }
 
-PagedKVLayerView PagedKVCache::layer_view(std::uint32_t layer,
-                                          const KVExecutionRowHandle* row) const {
-    if (layer >= layers_) { throw std::out_of_range("Paged KV layer is out of range"); }
-    const bool scaled        = ops::d256_kv_cache_profile(storage_).quant_group != 0;
-    const std::size_t stride = scaled ? 4ULL : 2ULL;
-    const std::size_t base   = static_cast<std::size_t>(layer) * stride;
+std::size_t PagedKVCache::layer_rank(std::uint32_t layer, std::uint32_t part) const {
+    return pages_.plane_rank(plane_base(layer, part));
+}
+
+PagedKVLayerView PagedKVCache::layer_view(std::uint32_t layer, const KVExecutionRowHandle* row,
+                                          std::uint32_t part) const {
+    const bool scaled      = ops::d256_kv_cache_profile(storage_).quant_group != 0;
+    const std::size_t base = plane_base(layer, part);
     // The layer reads the copy of the table on its own rank; a kernel cannot follow a pointer into
     // another device's memory.
     const Tensor block_table =
-        row == nullptr ? Tensor() : execution_tables_.row(*row, layer_rank(layer));
+        row == nullptr ? Tensor() : execution_tables_.row(*row, layer_rank(layer, part));
     return PagedKVLayerView{
         .k_pages       = pages_.plane(base),
         .v_pages       = pages_.plane(base + 1),
@@ -198,14 +215,15 @@ KvCacheStorage PagedKVCache::layer_storage(std::uint32_t layer) const {
     return layer_storage_.empty() ? storage_ : layer_storage_[layer];
 }
 
-PagedKVBatchLayerView PagedKVCache::batch_layer_view(std::uint32_t layer) const {
-    const PagedKVLayerView direct = layer_view(layer, nullptr);
+PagedKVBatchLayerView PagedKVCache::batch_layer_view(std::uint32_t layer,
+                                                     std::uint32_t part) const {
+    const PagedKVLayerView direct = layer_view(layer, nullptr, part);
     return PagedKVBatchLayerView{
         .k_pages       = direct.k_pages,
         .v_pages       = direct.v_pages,
         .k_scale_pages = direct.k_scale_pages,
         .v_scale_pages = direct.v_scale_pages,
-        .block_tables  = execution_tables_.matrix(layer_rank(layer)),
+        .block_tables  = execution_tables_.matrix(layer_rank(layer, part)),
         .head_dim      = direct.head_dim,
         .num_kv_heads  = direct.num_kv_heads,
         .storage       = direct.storage,

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -294,6 +295,17 @@ std::uint64_t GdnConfig::conv_channels() const {
                                  value_width(), "GDN convolution channels");
 }
 
+bool tensor_parallel_divides_attention(const TextConfig& text, std::size_t ranks) {
+    // NINFER_TP_ATTENTION=rank0 keeps every attention layer whole on rank 0, as before the split.
+    const char* mode = std::getenv("NINFER_TP_ATTENTION");
+    if (mode != nullptr && std::string(mode) == "rank0") { return false; }
+    if (!text.attention || ranks < 2) { return false; }
+    const auto& a = *text.attention;
+    // The attention kernels instantiate the 27B's share (twelve query heads over two KV heads).
+    return a.head_dim == 256 && a.num_attention_heads == 24 && a.num_key_value_heads == 4 &&
+           ranks == 2;
+}
+
 TextConfig tensor_parallel_share(const TextConfig& text, std::size_t ranks) {
     if (ranks < 2) { throw std::invalid_argument("tensor parallelism needs two or more devices"); }
     const auto* dense = std::get_if<DenseConfig>(&text.ffn);
@@ -306,6 +318,10 @@ TextConfig tensor_parallel_share(const TextConfig& text, std::size_t ranks) {
                                     " does not divide the GDN heads and FFN rows");
     }
     TextConfig out = text;
+    if (tensor_parallel_divides_attention(text, ranks)) {
+        out.attention->num_attention_heads /= static_cast<std::uint32_t>(ranks);
+        out.attention->num_key_value_heads /= static_cast<std::uint32_t>(ranks);
+    }
     out.gdn->linear_num_key_heads /= static_cast<std::uint32_t>(ranks);
     out.gdn->linear_num_value_heads /= static_cast<std::uint32_t>(ranks);
     std::get<DenseConfig>(out.ffn).intermediate_size /= static_cast<std::uint32_t>(ranks);

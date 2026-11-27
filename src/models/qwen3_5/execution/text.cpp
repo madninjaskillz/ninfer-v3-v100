@@ -891,8 +891,10 @@ TextContext::AttentionInputs TextContext::attention_inputs(const BlockParameters
     const auto& p  = std::get<AttentionParameters>(w.mixer);
     cudaStream_t s = ctx_.stream;
     const int T    = x.ne[1];
+    // A tensor-parallel rank's heads when the attention is divided, else the model's.
+    const TextConfig& acfg = layer_config();
 
-    const auto projection        = workspace::text_attention_projection(work_, config_, T);
+    const auto projection        = workspace::text_attention_projection(work_, acfg, T);
     Tensor h                     = projection.hidden;
     const Tensor& input_signs    = projection_signs(p.projection);
     const InputBasis input_basis = rotated(input_signs) ? InputBasis::Rotated : InputBasis::Primal;
@@ -902,30 +904,30 @@ TextContext::AttentionInputs TextContext::attention_inputs(const BlockParameters
         ops::rmsnorm(x, w.input_norm, config_.rms_norm_eps, true, h, s);
     }
 
-    Tensor q         = projection.query.view({dimension(config_.attention->head_dim),
-                                              dimension(config_.attention->num_attention_heads), T});
-    Tensor gate      = projection.gate.view({dimension(config_.attention->head_dim),
-                                             dimension(config_.attention->num_attention_heads), T});
-    Tensor k         = projection.key.view({dimension(config_.attention->head_dim),
-                                            dimension(config_.attention->num_key_value_heads), T});
-    Tensor v         = projection.value.view({dimension(config_.attention->head_dim),
-                                              dimension(config_.attention->num_key_value_heads), T});
-    Tensor q_flat    = q.view({dimension(config_.attention->query_width()), T});
-    Tensor gate_flat = gate.view({dimension(config_.attention->query_width()), T});
-    Tensor k_flat    = k.view({dimension(config_.attention->key_width()), T});
-    Tensor v_flat    = v.view({dimension(config_.attention->key_width()), T});
+    Tensor q         = projection.query.view({dimension(acfg.attention->head_dim),
+                                              dimension(acfg.attention->num_attention_heads), T});
+    Tensor gate      = projection.gate.view({dimension(acfg.attention->head_dim),
+                                             dimension(acfg.attention->num_attention_heads), T});
+    Tensor k         = projection.key.view({dimension(acfg.attention->head_dim),
+                                            dimension(acfg.attention->num_key_value_heads), T});
+    Tensor v         = projection.value.view({dimension(acfg.attention->head_dim),
+                                              dimension(acfg.attention->num_key_value_heads), T});
+    Tensor q_flat    = q.view({dimension(acfg.attention->query_width()), T});
+    Tensor gate_flat = gate.view({dimension(acfg.attention->query_width()), T});
+    Tensor k_flat    = k.view({dimension(acfg.attention->key_width()), T});
+    Tensor v_flat    = v.view({dimension(acfg.attention->key_width()), T});
     attention_projection(h, p, q_flat, gate_flat, k_flat, v_flat, work_, s, input_basis, prefill);
     if (const LoraBlock* lora = lora_block()) {
         std::array<Tensor, 4> outputs{q_flat, gate_flat, k_flat, v_flat};
         apply_lora_site(lora->attention_input, h, outputs, lora_columns(T), work_, s);
     }
 
-    const auto results = workspace::text_attention_results(work_, config_, T);
+    const auto results = workspace::text_attention_results(work_, acfg, T);
     Tensor qn =
-        results.normalized_query.view({dimension(config_.attention->head_dim),
-                                       dimension(config_.attention->num_attention_heads), T});
-    Tensor kn = results.normalized_key.view({dimension(config_.attention->head_dim),
-                                             dimension(config_.attention->num_key_value_heads), T});
+        results.normalized_query.view({dimension(acfg.attention->head_dim),
+                                       dimension(acfg.attention->num_attention_heads), T});
+    Tensor kn = results.normalized_key.view({dimension(acfg.attention->head_dim),
+                                             dimension(acfg.attention->num_key_value_heads), T});
     ops::rmsnorm(q, p.query_norm, config_.rms_norm_eps, true, qn, s);
     ops::rmsnorm(k, p.key_norm, config_.rms_norm_eps, true, kn, s);
     const Tensor& rope_positions =
@@ -939,6 +941,13 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     const auto& p  = std::get<AttentionParameters>(w.mixer);
     cudaStream_t s = ctx_.stream;
     const int T    = x.ne[1];
+    // A tensor-parallel rank attends with its own KV heads over its own planes of the cache.
+    const TextConfig& acfg     = layer_config();
+    const std::uint32_t kv_part =
+        &acfg != &config_ && acfg.attention->num_key_value_heads !=
+                                 config_.attention->num_key_value_heads
+            ? static_cast<std::uint32_t>(tensor_rank_)
+            : 0U;
     if (active_causal_attention_envelope_ == nullptr) {
         throw std::logic_error("Text GQA execution envelope is not set");
     }
@@ -950,8 +959,8 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     const Tensor& cache_positions =
         active_cache_positions_ != nullptr ? *active_cache_positions_ : io_.pos;
 
-    Tensor a = inputs.attention.view({dimension(config_.attention->head_dim),
-                                      dimension(config_.attention->num_attention_heads), T});
+    Tensor a = inputs.attention.view({dimension(acfg.attention->head_dim),
+                                      dimension(acfg.attention->num_attention_heads), T});
     const Tensor& kv_table_rows =
         active_kv_table_rows_ != nullptr ? *active_kv_table_rows_ : io_.text_kv_table_row;
     if (active_sequence_batch_ != 0) {
@@ -959,39 +968,39 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
         if (width <= 0 || width * active_sequence_batch_ != T) {
             throw std::logic_error("Text sequence batch binding does not match aggregate columns");
         }
-        Tensor q_batch        = qn.view({dimension(config_.attention->head_dim),
-                                         dimension(config_.attention->num_attention_heads), width,
+        Tensor q_batch        = qn.view({dimension(acfg.attention->head_dim),
+                                         dimension(acfg.attention->num_attention_heads), width,
                                          active_sequence_batch_});
-        Tensor k_batch        = kn.view({dimension(config_.attention->head_dim),
-                                         dimension(config_.attention->num_key_value_heads), width,
+        Tensor k_batch        = kn.view({dimension(acfg.attention->head_dim),
+                                         dimension(acfg.attention->num_key_value_heads), width,
                                          active_sequence_batch_});
-        Tensor v_batch        = v.view({dimension(config_.attention->head_dim),
-                                        dimension(config_.attention->num_key_value_heads), width,
+        Tensor v_batch        = v.view({dimension(acfg.attention->head_dim),
+                                        dimension(acfg.attention->num_key_value_heads), width,
                                         active_sequence_batch_});
-        Tensor a_batch        = a.view({dimension(config_.attention->head_dim),
-                                        dimension(config_.attention->num_attention_heads), width,
+        Tensor a_batch        = a.view({dimension(acfg.attention->head_dim),
+                                        dimension(acfg.attention->num_attention_heads), width,
                                         active_sequence_batch_});
         Tensor position_batch = cache_positions.view({width, active_sequence_batch_});
         const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
         ops::causal_softmax_attention(
             q_batch, k_batch, v_batch, position_batch, valid, kv_table_rows,
-            {dimension(config_.attention->head_dim),
-             dimension(config_.attention->num_attention_heads),
-             dimension(config_.attention->num_key_value_heads)},
-            static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
-            batch_text_kv_->batch_layer_view(fidx), *active_causal_attention_envelope_, work_,
+            {dimension(acfg.attention->head_dim),
+             dimension(acfg.attention->num_attention_heads),
+             dimension(acfg.attention->num_key_value_heads)},
+            static_cast<float>(1.0 / std::sqrt(static_cast<double>(acfg.attention->head_dim))),
+            batch_text_kv_->batch_layer_view(fidx, kv_part), *active_causal_attention_envelope_, work_,
             a_batch, ctx_.execution_view());
     } else {
         ops::causal_softmax_attention(
             qn, kn, v, cache_positions, Tensor{}, kv_table_rows,
-            {dimension(config_.attention->head_dim),
-             dimension(config_.attention->num_attention_heads),
-             dimension(config_.attention->num_key_value_heads)},
-            static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
-            batch_text_kv_->batch_layer_view(fidx), *active_causal_attention_envelope_, work_, a,
+            {dimension(acfg.attention->head_dim),
+             dimension(acfg.attention->num_attention_heads),
+             dimension(acfg.attention->num_key_value_heads)},
+            static_cast<float>(1.0 / std::sqrt(static_cast<double>(acfg.attention->head_dim))),
+            batch_text_kv_->batch_layer_view(fidx, kv_part), *active_causal_attention_envelope_, work_, a,
             ctx_.execution_view());
     }
-    Tensor gated = a.view({dimension(config_.attention->query_width()), T});
+    Tensor gated = a.view({dimension(acfg.attention->query_width()), T});
     if (rotated(p.output.hadamard_signs)) {
         ops::sigmoid_mul_hadamard(gate, a, p.output.hadamard_signs, gated, s);
         project_residual(gated, p.output, x, InputBasis::Rotated, ph == Phase::Prefill);
@@ -1581,8 +1590,10 @@ void TextContext::run_staged(Tensor& x, Phase ph, Tap& tap) {
 // Runs every layer with each rank issuing its share of it. Rank 0 sends the residual and the
 // control tensors to the other ranks once, and each holds a replica of the residual from then on.
 // A GDN mixer or an FFN is one exchange: every rank projects its share into an FP32 partial and
-// every replica adds the sum of the partials. Attention runs on rank 0 alone, an exchange with one
-// contributor. The replicas stay equal, and rank 0's ends the pass where one device's would.
+// every replica adds the sum of the partials. Attention is the same exchange over every rank, each
+// with its share of the KV heads, when tensor_parallel_divides_attention; otherwise it runs on rank
+// 0 alone, an exchange with one contributor. The replicas stay equal, and rank 0's ends the pass
+// where one device's would.
 template <class Tap>
 void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
     if constexpr (Tap::enabled) {
@@ -1729,6 +1740,13 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
         const char* value = std::getenv("NINFER_TP_DIAG_SKIP_ATTENTION");
         return value != nullptr && value[0] == '1';
     }();
+    // Every rank attends with its share of the KV heads when the attention is divided; otherwise
+    // rank 0 alone runs it.
+    const std::size_t attention_ranks =
+        tp.shard.attention && config_.attention &&
+                tp.shard.attention->num_key_value_heads != config_.attention->num_key_value_heads
+            ? ranks
+            : 1;
     const auto layers = static_cast<std::uint32_t>(parameters_.text.layers.size());
     for (std::uint32_t layer = 0; layer < layers; ++layer) {
         const auto block = [&](std::size_t rank) -> const BlockParameters& {
@@ -1743,8 +1761,8 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
             }
             if (full && skip_attention) {
             } else if (full) {
-                exchange_step(1, [&](std::size_t, Tensor& replica) {
-                    attn_mix(block(0), replica, compact, ph);
+                exchange_step(attention_ranks, [&](std::size_t rank, Tensor& replica) {
+                    attn_mix(block(rank), replica, compact, ph);
                 });
             } else {
                 exchange_step(ranks, [&](std::size_t rank, Tensor& replica) {

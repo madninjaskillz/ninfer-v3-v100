@@ -2,6 +2,7 @@
 #include "models/qwen3_5/execution/rotation.h"
 
 #include "ninfer/ops/attn_input_proj.h"
+#include "ninfer/ops/linear.h"
 #include "ninfer/ops/rope.h"
 
 #include <stdexcept>
@@ -16,6 +17,12 @@ void require_rope_axes(const Tensor& positions, const RopeConfig& config) {
             throw std::invalid_argument("text RoPE: this MRoPE axis mapping has no native route");
         }
     }
+}
+
+// A fused input projection holding a tensor-parallel share of the heads: fewer rows than the
+// model's whole projection, which the fused kernels serve.
+bool tensor_parallel_share(const Weight& weight, const Tensor& query, const Tensor& key) {
+    return weight.n == 2 * (query.ne[0] + key.ne[0]) && weight.n < 14336 && weight.k == 5120;
 }
 
 } // namespace
@@ -33,6 +40,15 @@ std::size_t attention_projection_workspace_bytes(const AttentionParameters& para
     const Tensor& signs = projection_signs(parameters.projection);
     if (const auto* single = std::get_if<LinearParameters>(&parameters.projection)) {
         const auto& weight = single->weight;
+        if (weight.n < 14336 && weight.k == 5120) {
+            // A tensor-parallel share (linear_rows): its BF16 rows plus linear()'s own workspace,
+            // at most a whole projection's.
+            return rotated_workspace_bytes(
+                signs, weight.k, last,
+                static_cast<std::size_t>(weight.n) * static_cast<std::size_t>(last) * 6U + 65536U +
+                    ops::linear_workspace_capacity_bytes(weight.qtype, weight.n, weight.k,
+                                                         policy(single->policy), first, last));
+        }
         return rotated_workspace_bytes(
             signs, weight.k, last,
             ops::attn_input_proj_workspace_capacity_bytes(weight.qtype, weight.n, weight.k,
@@ -61,6 +77,12 @@ void attention_projection(const Tensor& hidden, const AttentionParameters& param
                              policy(pair->policy), workspace, stream);
     } else {
         const auto& single = std::get<LinearParameters>(parameters.projection);
+        if (tensor_parallel_share(single.weight, query, key)) {
+            // A tensor-parallel rank's query, key, gate and value rows, in the stored order.
+            Tensor* const outputs[] = {&query, &key, &gate, &value};
+            ops::linear_rows(x, single.weight, outputs, policy(single.policy), workspace, stream);
+            return;
+        }
         ops::attn_input_proj(x, single.weight, query, gate, key, value, policy(single.policy),
                              workspace, stream);
     }

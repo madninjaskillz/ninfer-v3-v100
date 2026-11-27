@@ -68,6 +68,13 @@ struct VoltaFlashTiling<CausalD256H24Kv4> {
     static constexpr int ncols1 = 16;
 };
 
+// A tensor-parallel rank's half of the 27B keeps its group of six.
+template <>
+struct VoltaFlashTiling<CausalD256H12Kv2> {
+    static constexpr int ncols2 = 2;
+    static constexpr int ncols1 = 16;
+};
+
 template <>
 struct VoltaFlashTiling<CausalD256H16Kv2> {
     static constexpr int ncols2 = 8;
@@ -691,6 +698,7 @@ void volta_flash_launch_impl(const Tensor& q, const Tensor& k, const Tensor& v,
 std::size_t causal_attention_volta_flash_meta_elements(std::int32_t q_heads, std::int32_t tokens) {
     if (q_heads == CausalD256H24Kv4::QHeads) { return meta_elements_impl<CausalD256H24Kv4>(tokens); }
     if (q_heads == CausalD256H16Kv2::QHeads) { return meta_elements_impl<CausalD256H16Kv2>(tokens); }
+    if (q_heads == CausalD256H12Kv2::QHeads) { return meta_elements_impl<CausalD256H12Kv2>(tokens); }
     throw std::invalid_argument("gqa_attention volta flash: unsupported Q head geometry");
 }
 
@@ -703,6 +711,10 @@ std::uint32_t causal_attention_volta_flash_kernel_nodes(std::int32_t q_heads, bo
     }
     if (q_heads == CausalD256H16Kv2::QHeads) {
         return kernel_nodes_impl<CausalD256H16Kv2>(append, width, visible_keys,
+                                                   kVoltaFlashQBlockTokens);
+    }
+    if (q_heads == CausalD256H12Kv2::QHeads) {
+        return kernel_nodes_impl<CausalD256H12Kv2>(append, width, visible_keys,
                                                    kVoltaFlashQBlockTokens);
     }
     throw std::invalid_argument("gqa_attention volta flash: unsupported Q head geometry");
@@ -718,6 +730,12 @@ void causal_attention_volta_flash_launch(const Tensor& q, const Tensor& k, const
                                       cudaStream_t stream) {
     if (q.ne[1] == CausalD256H24Kv4::QHeads) {
         volta_flash_launch_impl<CausalD256H24Kv4>(q, k, v, positions, valid_columns, table_rows, scale, cache,
+                                               envelope, q_block_tokens, k_gathered, v_gathered,
+                                               mask, q_f32, out_f32, dst_meta, out, stream);
+        return;
+    }
+    if (q.ne[1] == CausalD256H12Kv2::QHeads) {
+        volta_flash_launch_impl<CausalD256H12Kv2>(q, k, v, positions, valid_columns, table_rows, scale, cache,
                                                envelope, q_block_tokens, k_gathered, v_gathered,
                                                mask, q_f32, out_f32, dst_meta, out, stream);
         return;

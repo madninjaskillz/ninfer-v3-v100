@@ -469,7 +469,10 @@ ProposalWeights bind_proposal(Bindings& b, const artifact::Proposal& proposal,
     out.rows = static_cast<std::uint32_t>(rows);
     const std::vector<std::string> inputs{std::string(options.speculative_component()) +
                                           "/final_hidden"};
-    if (options.tensor_parallel && std::getenv("NINFER_TP_HEAD_WHOLE") == nullptr &&
+    // The stored proposal head of the 27B is a format a selection cannot cut by rows, so dividing it
+    // is opt-in (NINFER_TP_PROPOSAL_DIVIDE=1) for heads that can be.
+    const char* divide = std::getenv("NINFER_TP_PROPOSAL_DIVIDE");
+    if (options.tensor_parallel && divide != nullptr && divide[0] == '1' &&
         rows / 256 >= options.ranks) {
         out.head_shares =
             bind_head_shares(b, "proposal/head", rows, target.hidden_size, inputs, options);

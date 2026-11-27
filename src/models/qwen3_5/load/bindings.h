@@ -51,6 +51,19 @@ public:
                                  std::optional<QType> exact_format, std::size_t rank,
                                  const ParameterPiece& piece);
 
+    // One row range of each of several matrix parameters that are stored as row ranges of one
+    // object (a fused projection), bound as one device object on `rank` holding the pieces stacked
+    // in order, and each parameter a weight over its rows of it: the pieces stay one fused weight,
+    // as the stored parameters are. Returns the weights in `names` order.
+    struct JointRows {
+        std::string name;
+        artifact::Shape shape;
+        std::vector<std::string> inputs;
+        std::pair<std::uint64_t, std::uint64_t> rows;
+    };
+    [[nodiscard]] std::vector<WeightId> joint_rows(const std::vector<JointRows>& parameters,
+                                                   std::size_t rank);
+
     [[nodiscard]] const PendingWeight& at(WeightId id) const { return weights.at(id.index); }
 
     [[nodiscard]] WeightUseId use(WeightId id, std::string_view input) const;

@@ -137,6 +137,68 @@ WeightId Bindings::piece(const std::string& name, const artifact::Shape& shape,
     return id;
 }
 
+std::vector<WeightId> Bindings::joint_rows(const std::vector<JointRows>& parameters,
+                                           std::size_t rank) {
+    if (parameters.empty()) { throw std::invalid_argument("a joint piece needs parameters"); }
+    std::optional<artifact::ObjectHandle> object;
+    std::uint64_t columns = 0;
+    artifact::ObjectSelection selection;
+    for (const JointRows& parameter : parameters) {
+        const auto found = binder.reader().directory().bindings.find(parameter.name);
+        if (found == binder.reader().directory().bindings.end()) {
+            throw artifact::ArtifactError("missing logical parameter " + parameter.name);
+        }
+        const artifact::Binding& whole = found->second;
+        if (parameter.shape.size() != 2 ||
+            weight_element_count(parameter.shape) != whole.elements || whole.parts.size() != 1) {
+            throw artifact::ArtifactError(parameter.name +
+                                          ": a joint piece needs a matrix stored as one part");
+        }
+        const auto& part   = whole.parts.front();
+        const auto stored  = binder.reader().geometry(part.object);
+        columns            = parameter.shape[1];
+        if ((object && object->index != part.object.index) || stored.shape.size() != 2 ||
+            stored.shape[1] != columns || part.begin % columns != 0) {
+            throw artifact::ArtifactError(parameter.name +
+                                          ": a joint piece needs rows of one shared object");
+        }
+        object                    = part.object;
+        const std::uint64_t first = part.begin / columns;
+        const auto [begin, end]   = parameter.rows;
+        if (begin >= end || end > parameter.shape[0]) {
+            throw std::invalid_argument(parameter.name + ": a joint piece's rows leave the parameter");
+        }
+        selection.row_ranges.emplace_back(first + begin, first + end);
+    }
+    selection.columns = {{0, columns}};
+    const artifact::ObjectHandle handle = binder.select_device(*object, std::move(selection), rank);
+    std::vector<WeightId> out;
+    std::uint64_t row = 0;
+    for (const JointRows& parameter : parameters) {
+        const std::uint64_t rows = parameter.rows.second - parameter.rows.first;
+        artifact::Binding binding;
+        binding.parts.push_back({handle, row * columns, (row + rows) * columns});
+        binding.elements = rows * columns;
+        row += rows;
+        PendingWeight pending;
+        pending.reference = {parameter.name + "@" + std::to_string(rank),
+                             artifact::Shape{rows, columns}, std::move(binding),
+                             artifact::Residency::Device};
+        add_uses(pending, parameter.name, parameter.inputs, true);
+        for (const WeightUse& use : pending.uses) {
+            if (use.hadamard_signs) {
+                throw std::invalid_argument(parameter.name + "@" + use.input +
+                                            ": tensor parallelism cannot split a rotated input");
+            }
+        }
+        pending.source_objects.push_back(binder.object_id(handle));
+        pending.rank = rank;
+        out.push_back(WeightId{weights.size()});
+        weights.push_back(std::move(pending));
+    }
+    return out;
+}
+
 void Bindings::add_uses(PendingWeight& pending, const std::string& name,
                         const std::vector<std::string>& inputs, bool) {
     [[maybe_unused]] bool ggml_block_parameter = !pending.reference.binding.parts.empty();

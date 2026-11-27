@@ -1,6 +1,7 @@
 #include "models/qwen3_5/load.h"
 
 #include "artifact/reader.h"
+#include "core/device.h"
 #include "core/dtype.h"
 #include "core/evictable_weight_pool.h"
 #include "core/paged_kv_cache.h"
@@ -52,10 +53,18 @@ void volta_prepack_weights(const std::vector<BoundWeight>& bound, bool reupload)
             complete.parts = {WeightRegion{parent, 0, g.elements}};
             // The permutation never reads the activation divisor; any positive value passes validation.
             Weight native = native_weight(complete, 1.0F);
+            // A tensor-parallel rank's pieces live on its own device: permute them there.
+            int current = 0;
+            CUDA_CHECK(cudaGetDevice(&current));
+            if (attributes.device != current) { CUDA_CHECK(cudaSetDevice(attributes.device)); }
             if (fp8) {
                 ops::detail::fp8_prepack_qpn_sm70(native, nullptr);
             } else {
                 ops::detail::nvfp4_prepack_qpn_sm70(native, nullptr);
+            }
+            if (attributes.device != current) {
+                CUDA_CHECK(cudaDeviceSynchronize());
+                CUDA_CHECK(cudaSetDevice(current));
             }
             mutable_parent->geometry.layout = QuantLayout::VoltaQpnPrepacked;
         }

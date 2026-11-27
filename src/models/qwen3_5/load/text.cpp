@@ -97,12 +97,24 @@ GdnWeights bind_gdn_share(Bindings& b, const TextConfig& text, const std::string
     const Range value  = share(heads, g.linear_value_head_dim, rank, ranks);
     const auto input   = std::vector<std::string>{p + "mixer_input"};
     GdnWeights out;
-    out.query        = b.piece(p + "gdn/query", {k, h}, input, {}, rank, rows(key));
-    out.key          = b.piece(p + "gdn/key", {k, h}, input, {}, rank, rows(key));
-    out.value        = b.piece(p + "gdn/value", {v, h}, input, {}, rank, rows(value));
-    out.z            = b.piece(p + "gdn/z", {v, h}, input, {}, rank, rows(value));
-    out.a_projection = bind_replica(b, p + "gdn/a_projection", {heads, h}, input, {}, rank);
-    out.b_projection = bind_replica(b, p + "gdn/b_projection", {heads, h}, input, {}, rank);
+    // The fused input projection keeps its rows together: q, k, v and z of the rank's heads in one
+    // device object, as one card's stored object holds all of them.
+    const std::vector<WeightId> qkvz = b.joint_rows({{p + "gdn/query", {k, h}, input, key},
+                                                     {p + "gdn/key", {k, h}, input, key},
+                                                     {p + "gdn/value", {v, h}, input, value},
+                                                     {p + "gdn/z", {v, h}, input, value}},
+                                                    rank);
+    out.query = qkvz[0];
+    out.key   = qkvz[1];
+    out.value = qkvz[2];
+    out.z     = qkvz[3];
+    // The gating projection is whole on every rank, and fused as it is stored.
+    const std::vector<WeightId> gating =
+        b.joint_rows({{p + "gdn/a_projection", {heads, h}, input, {0, heads}},
+                      {p + "gdn/b_projection", {heads, h}, input, {0, heads}}},
+                     rank);
+    out.a_projection = gating[0];
+    out.b_projection = gating[1];
     out.a_log        = bind_replica(b, p + "gdn/a_log", {heads}, {}, QType::FP32, rank);
     out.dt_bias      = bind_replica(b, p + "gdn/dt_bias", {heads}, {}, QType::FP32, rank);
     out.convolution  = b.piece(p + "gdn/convolution", {g.linear_conv_kernel_dim, g.conv_channels()},
@@ -120,8 +132,11 @@ DenseWeights bind_dense_share(Bindings& b, std::uint64_t h, std::uint64_t interm
                               const std::string& p, std::size_t rank, std::size_t ranks) {
     const Range part  = share(intermediate, 1, rank, ranks);
     const auto input  = std::vector<std::string>{p + "ffn_input"};
-    return {b.piece(p + "mlp/gate", {intermediate, h}, input, {}, rank, rows(part)),
-            b.piece(p + "mlp/up", {intermediate, h}, input, {}, rank, rows(part)),
+    // Gate and up stay one fused gate/up weight, as stored: the rank's gate rows, then its up rows.
+    const std::vector<WeightId> gate_up = b.joint_rows(
+        {{p + "mlp/gate", {intermediate, h}, input, part}, {p + "mlp/up", {intermediate, h}, input, part}},
+        rank);
+    return {gate_up[0], gate_up[1],
             b.piece(p + "mlp/down", {h, intermediate}, {p + "mlp/product"}, {}, rank,
                     columns({part}))};
 }

@@ -274,7 +274,8 @@ void test_parted_roundtrip() {
     };
     fill(0, 0x01);
     fill(1, 0x00);
-    q36::HostStatePool host(layout.host, 1);
+    ninfer::HostContextArena parted_backing(layout.host.image_bytes, layout.host.image_bytes);
+    q36::HostStatePool host(parted_backing, layout.host);
     const auto handle = host.allocate();
     const ninfer::RankStreams streams = ninfer::RankStreams::compute(device);
     pool.copy_to_host(0, host.writable_view(*handle), streams);

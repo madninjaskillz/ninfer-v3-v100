@@ -149,6 +149,19 @@ eager, uneven split, MTP: short/long/continuation/repeat identical). Needed: ove
 ranges on one rank upload in separate passes (rank 0 holds the whole head and its share).
 MTP drafts use the optimized proposal head, not the output head, so 2a only helped verify.
 
+Step 2b, proposal head (624a16cae, ce257524a): MTP drafts project the optimized proposal head,
+but the 27B's stored proposal head cannot be cut by rows ("a selection cuts only contiguous
+matrices, ggml blocks, row-scaled FP8 and block-scaled NVFP4 matrices"), so dividing it is opt-in
+(`NINFER_TP_PROPOSAL_DIVIDE=1`) and off here. The MTP layer's FFN and attention (upstream
+db1559370, 96c577788) are not ported: one layer per draft, under 1% of a round by bytes read.
+
+Step 4 experiments, exchange without cross-device events (opt-in, both pass the real TP test):
+- `NINFER_TP_EXCHANGE=flags`: device counters, peer reads: plain 36.7 tok/s (events: 45.7).
+- `NINFER_TP_EXCHANGE=hostflags`: counters and partials in mapped host memory: 36.7.
+Both lose ~5 ms per pass, so the cost is the spin-wait scheme on these cards, not the
+transport; the event-ordered peer-read exchange stays the default. No nsys in the build image,
+so the cause is not profiled.
+
 ## Resume
 
 Local clone: scratchpad `tp/`. Sync: `git push origin HEAD:refs/heads/tp-sync`, then in

@@ -170,6 +170,8 @@ struct ProposalParameters {
     LinearParameters head;
     std::optional<Tensor> token_ids;
     std::uint32_t rows = 0;
+    // Tensor parallelism: every rank's rows of the head.
+    HeadShares head_shares;
 };
 
 // The lossy-prefill scout's int4 parameters (ops::LinearPolicy::ScoutA4Int,

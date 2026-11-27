@@ -179,6 +179,8 @@ struct ProposalWeights {
     std::optional<WeightId> token_ids;
     std::uint32_t rows = 0;
     std::vector<std::int32_t> global_token_ids;
+    // Tensor parallelism: every rank's rows of the head, each read as the head is. Empty otherwise.
+    HeadShareWeights head_shares;
 };
 
 // Handles refer to the frozen model's weight array. No artifact ID lookup is needed in execution.

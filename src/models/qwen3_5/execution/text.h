@@ -122,11 +122,13 @@ public:
     TextContext(const TextContext&)            = delete;
     TextContext& operator=(const TextContext&) = delete;
 
-    void set_proposal_head(const LinearParameters* weight, const std::int32_t* ids,
-                           int count) noexcept {
-        proposal_head_     = weight;
-        proposal_head_ids_ = ids;
-        proposal_head_n_   = count;
+    // `shares` divides `weight` over the tensor-parallel ranks (see project_head), or nullptr.
+    void set_proposal_head(const LinearParameters* weight, const std::int32_t* ids, int count,
+                           const HeadShares* shares = nullptr) noexcept {
+        proposal_head_        = weight;
+        proposal_head_ids_    = ids;
+        proposal_head_n_      = count;
+        proposal_head_shares_ = shares;
     }
 
     void set_rope_delta(std::int32_t delta) noexcept { rope_delta_ = delta; }
@@ -447,6 +449,7 @@ private:
     const Tensor* final_norm_                   = nullptr;
     const LinearParameters* lm_head_            = nullptr;
     const LinearParameters* proposal_head_      = nullptr;
+    const HeadShares* proposal_head_shares_     = nullptr;
     const std::int32_t* proposal_head_ids_      = nullptr;
     int proposal_head_n_                        = 0;
     const ops::SamplingConfig* sampling_config_ = nullptr;

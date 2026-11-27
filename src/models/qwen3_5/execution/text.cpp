@@ -271,7 +271,7 @@ TextContext::TextContext(DeviceContext& ctx, const execution::Parameters& weight
         const auto& p = *parameters_.proposal;
         set_proposal_head(
             &p.head, p.token_ids ? static_cast<const std::int32_t*>(p.token_ids->data) : nullptr,
-            dimension(p.rows));
+            dimension(p.rows), &p.head_shares);
     }
 }
 
@@ -583,7 +583,7 @@ void TextContext::proposal_argmax(const Tensor& hidden, Tensor& logits, Tensor& 
                                      static_cast<std::uint64_t>(T));
     if (proposal_head_ != nullptr) {
         Tensor proposal_logits = work_.alloc(DType::BF16, {proposal_head_n_, T});
-        project(hidden, *proposal_head_, proposal_logits, work_, ctx_.stream);
+        project_head(hidden, *proposal_head_, proposal_head_shares_, proposal_logits);
         ops::argmax(proposal_logits, proposal_tokens,
                     proposal_head_ids_
                         ? proposal_head_n_

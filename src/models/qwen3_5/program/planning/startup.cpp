@@ -623,6 +623,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         if (plan.proposal_head == ProposalHead::Optimized) {
             matrix(layout, DType::BF16, dimension(parameters.proposal->rows), columns);
             linear_scratch(layout, parameters.proposal->head, columns, columns);
+            divided_head_scratch(layout, parameters.proposal->head_shares, columns, columns);
             context_rows_scratch(layout, columns);
         } else {
             linear_scratch(layout, parameters.mtp->output_head, columns, columns);
@@ -1470,6 +1471,7 @@ std::size_t divided_head_link_bytes(const SequencePlanImpl& plan) {
     };
     widest_of(parameters.text.output_head_shares);
     if (parameters.mtp) { widest_of(parameters.mtp->output_head_shares); }
+    if (parameters.proposal) { widest_of(parameters.proposal->head_shares); }
     return widest * static_cast<std::size_t>(plan.max_concurrency) *
            (max_verify_drafts(plan.round_shapes) + 1U);
 }

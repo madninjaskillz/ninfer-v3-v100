@@ -97,8 +97,8 @@ public:
     // Each rank's rows of a divided head, read as the whole head is: through the Uses.
     HeadShares head_shares(const HeadShareWeights& w) const {
         HeadShares out;
-        for (std::size_t rank = 0; rank < w.uses.size(); ++rank) {
-            out.shares.push_back(head(w.uses[rank]));
+        for (std::size_t rank = 0; rank < w.shares.size(); ++rank) {
+            out.shares.push_back(w.uses.empty() ? head(w.shares[rank]) : head(w.uses[rank]));
         }
         out.rows.assign(w.rows.begin(), w.rows.end());
         return out;
@@ -460,7 +460,8 @@ Parameters::Parameters(const Model& source) : model(source) {
     }
     if (w.proposal) {
         proposal =
-            ProposalParameters{prepare.head(w.proposal->head), std::nullopt, w.proposal->rows};
+            ProposalParameters{prepare.head(w.proposal->head), std::nullopt, w.proposal->rows,
+                               prepare.head_shares(w.proposal->head_shares)};
         if (w.proposal->token_ids) { proposal->token_ids = prepare.tensor(*w.proposal->token_ids); }
     }
     // The scout's int4 policy exists only in scout_a4_layers' copies; the model's own parameters,

@@ -467,8 +467,14 @@ ProposalWeights bind_proposal(Bindings& b, const artifact::Proposal& proposal,
     }
     ProposalWeights out;
     out.rows = static_cast<std::uint32_t>(rows);
-    out.head = b.parameter("proposal/head", {rows, target.hidden_size},
-                           {std::string(options.speculative_component()) + "/final_hidden"});
+    const std::vector<std::string> inputs{std::string(options.speculative_component()) +
+                                          "/final_hidden"};
+    if (options.tensor_parallel && std::getenv("NINFER_TP_HEAD_WHOLE") == nullptr &&
+        rows / 256 >= options.ranks) {
+        out.head_shares =
+            bind_head_shares(b, "proposal/head", rows, target.hidden_size, inputs, options);
+    }
+    out.head = b.parameter("proposal/head", {rows, target.hidden_size}, inputs);
     if (proposal.indexed) {
         out.token_ids = b.direct("proposal/token_ids", {rows}, QType::INT32);
         out.global_token_ids =

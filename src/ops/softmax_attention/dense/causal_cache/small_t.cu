@@ -167,10 +167,28 @@ bool causal_sm70_verify_hmma_enabled() noexcept {
 #endif
 }
 
+// A tensor-parallel rank's share (CausalD256H12Kv2, the 27B's group of six over two KV heads)
+// takes the same kernel unless NINFER_SM70_VERIFY_ATTN_HMMA_TP=0, which keeps its two-token
+// CUDA-core chunks.
+bool causal_sm70_verify_hmma_tp_enabled() noexcept {
+#if defined(NINFER_SM70)
+    static const bool enabled = [] {
+        const char* v = std::getenv("NINFER_SM70_VERIFY_ATTN_HMMA_TP");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
 bool causal_sm70_verify_hmma(std::int32_t q_heads, std::int32_t width, KvCacheStorage storage,
                              std::uint32_t keys) noexcept {
-    if (q_heads != CausalD256H24Kv4::QHeads || storage != KvCacheStorage::Int8Group64 ||
-        width < 1 || width > 8 || !causal_sm70_verify_hmma_enabled()) {
+    const bool geometry = q_heads == CausalD256H24Kv4::QHeads ||
+                          (q_heads == CausalD256H12Kv2::QHeads &&
+                           causal_sm70_verify_hmma_tp_enabled());
+    if (!geometry || storage != KvCacheStorage::Int8Group64 || width < 1 || width > 8 ||
+        !causal_sm70_verify_hmma_enabled()) {
         return false;
     }
     if (width == 1) { return keys >= static_cast<std::uint32_t>(kVoltaVerifyHmmaOneTokenKeys); }
@@ -186,7 +204,7 @@ std::int32_t causal_attention_split_capacity(std::int32_t q_heads, std::int32_t 
                                              CausalAttentionExecutionEnvelope envelope,
                                              std::int32_t batch_size,
                                              std::int32_t multiprocessor_count) {
-    if (tokens < 1 || tokens > (q_heads == 24 ? 8 : q_heads == 12 ? 2 : 6) ||
+    if (tokens < 1 || tokens > (q_heads == 24 || q_heads == 12 ? 8 : 6) ||
         envelope.min_visible_keys == 0 ||
         envelope.min_visible_keys > envelope.max_visible_keys) {
         throw std::invalid_argument("causal_softmax_attention split capacity: invalid profile");
@@ -254,7 +272,14 @@ std::int32_t causal_attention_split_capacity(std::int32_t q_heads, std::int32_t 
         return causal_small_t_launch_capacity<CausalD256H16Kv2>(envelope, tokens, cache_storage);
     }
     if (q_heads == CausalD256H12Kv2::QHeads) {
-        return causal_small_t_launch_capacity<CausalD256H12Kv2>(envelope, tokens, cache_storage);
+        const int capacity =
+            causal_small_t_launch_capacity<CausalD256H12Kv2>(envelope, tokens, cache_storage);
+        if (causal_sm70_verify_hmma(q_heads, tokens, cache_storage, envelope.max_visible_keys)) {
+            // The 27B's one wave at one CTA per SM, over half the KV heads: twice the splits.
+            return std::min(capacity, kVoltaVerifyHmmaSplits * CausalD256H24Kv4::KVHeads /
+                                          CausalD256H12Kv2::KVHeads);
+        }
+        return capacity;
     }
     throw std::invalid_argument(
         "causal_softmax_attention split capacity: unsupported head geometry");
@@ -284,9 +309,11 @@ void causal_attention_small_t_launch_for(const Tensor& q, bool append_input, con
     static constexpr SmallTI8SliceFn kG16Slices[] = {
         causal_small_t_i8_g16_t1, causal_small_t_i8_g16_t2, causal_small_t_i8_g16_t3,
         causal_small_t_i8_g16_t4, causal_small_t_i8_g16_t5, causal_small_t_i8_g16_t6};
-    static constexpr SmallTI8SliceFn kG12Slices[] = {causal_small_t_i8_g12_t1,
-                                                     causal_small_t_i8_g12_t2};
-    constexpr int kMaxTokens = Geometry::QHeads == 24 ? 8 : Geometry::QHeads == 12 ? 2 : 6;
+    static constexpr SmallTI8SliceFn kG12Slices[] = {
+        causal_small_t_i8_g12_t1, causal_small_t_i8_g12_t2, causal_small_t_i8_g12_t3,
+        causal_small_t_i8_g12_t4, causal_small_t_i8_g12_t5, causal_small_t_i8_g12_t6,
+        causal_small_t_i8_g12_t7, causal_small_t_i8_g12_t8};
+    constexpr int kMaxTokens = Geometry::QHeads == 16 ? 6 : 8;
     const SmallTI8SliceFn* slices;
     if constexpr (Geometry::QHeads == 24) {
         slices = kG24Slices;

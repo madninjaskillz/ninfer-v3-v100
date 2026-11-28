@@ -76,7 +76,7 @@ void launch_tc_partial_i8(const Tensor& q, CacheInput input, const Tensor& pos, 
     const bool packed_values = cache_v.dtype == DType::U8;
     const bool packed_keys   = cache_k.dtype == DType::U8;
 #if defined(NINFER_SM70)
-    if constexpr (Geometry::QHeads == 24) {
+    if constexpr (Geometry::QHeads == 24 || Geometry::QHeads == 12) {
         if (causal_sm70_verify_hmma(Geometry::QHeads, TokenTile, cache.storage,
                                     static_cast<std::uint32_t>(implementation_window))) {
             launch_hmma_partial_i8<Geometry, TokenTile, MultiBatch, Masked>(

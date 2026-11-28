@@ -55,9 +55,15 @@ void causal_small_t_i8_g16_t4(const SmallTI8SliceArgs& args);
 void causal_small_t_i8_g16_t5(const SmallTI8SliceArgs& args);
 void causal_small_t_i8_g16_t6(const SmallTI8SliceArgs& args);
 
-// A tensor-parallel rank's half of the 27B (CausalD256H12Kv2): query-row tiles 1..2, the sm_70
-// chunk width.
+// A tensor-parallel rank's half of the 27B (CausalD256H12Kv2): query-row tiles 1..2 (the sm_70
+// chunk width), and 3..8 for the tensor-core verify kernel.
 void causal_small_t_i8_g12_t1(const SmallTI8SliceArgs& args);
 void causal_small_t_i8_g12_t2(const SmallTI8SliceArgs& args);
+void causal_small_t_i8_g12_t3(const SmallTI8SliceArgs& args);
+void causal_small_t_i8_g12_t4(const SmallTI8SliceArgs& args);
+void causal_small_t_i8_g12_t5(const SmallTI8SliceArgs& args);
+void causal_small_t_i8_g12_t6(const SmallTI8SliceArgs& args);
+void causal_small_t_i8_g12_t7(const SmallTI8SliceArgs& args);
+void causal_small_t_i8_g12_t8(const SmallTI8SliceArgs& args);
 
 } // namespace ninfer::ops::detail

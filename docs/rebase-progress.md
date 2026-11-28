@@ -39,6 +39,15 @@ decode and FP16 cuBLAS prefill) kept beside ours, per-op measured at our TP shap
    (dirs `build-rb`, `build-rb-tests`), `rebase-probe/one.sh` (one bench arm, port 18191),
    `rebase-probe/s1.sh` (GPU session).
 
+7. `9b30930f3`: 🟦A's `bb493e8b4` (phase-4 docs) cherry-picked; `merged/tensor-parallel` has nothing
+   else past `076ab0c4d`.
+8. Go-live prepared (`rebase-probe/`): `golive-compare.py LIVE CAND...` (decode 1 and 4, prefill
+   2.2k and 16k, strict no-slower by default, `--tol` for noise; texts vs live), and
+   `golive.sh <build dir> "<reason>"` (backs up the live catalog via GET /admin/api/config, points
+   `engines.ninfer.builds.merged-tp` at the new dir with the old one as a rollback comment,
+   `apply-catalog.sh`, cards-free then merged-dense-tp, checks the running container mounts the new
+   dir, `live-check.py`). Rollback: `golive.sh merged-tp-41a96fdc8 "rollback: ..."`.
+
 ## Blocked
 
 GPU session 1 (`rebase-probe/s1.sh`, under `gpu.lock`) did not run: `switch-layout.sh cards-free`

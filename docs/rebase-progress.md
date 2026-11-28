@@ -48,9 +48,65 @@ decode and FP16 cuBLAS prefill) kept beside ours, per-op measured at our TP shap
    `apply-catalog.sh`, cards-free then merged-dense-tp, checks the running container mounts the new
    dir, `live-check.py`). Rollback: `golive.sh merged-tp-41a96fdc8 "rollback: ..."`.
 
-## Blocked
+## Session 1 (2026-11-28 12:34-12:50, `rebase-probe/logs/*-s1-*`, `res.jsonl`, `res-text.jsonl`)
 
-GPU session 1 (`rebase-probe/s1.sh`, under `gpu.lock`) did not run: `switch-layout.sh cards-free`
+Live flags (MTP 3, `--lm-head-draft`, `--tensor-split 0.55,0.45`, 4 lanes, 131072, INT8 KV, vision
+off), the same prompts on every arm; 2 reps for decode and prefill, 1 for the long prompts.
+`golive-compare.py s1-live s1-new s1-hmma`:
+
+| metric | live 41a96fdc8 | merge 0cfbc07bc | merge + 12-head TC verify d2eb8f155 |
+|---|---|---|---|
+| MTP decode, 1 request (reps) | 96.1 (98.5, 93.8) | 96.2 (95.9, 96.5) | 94.5 (92.5, 96.5) |
+| MTP decode, 4 requests total | 212.5 | 211.6 | 213.4 |
+| prefill ~2.2k tokens | 1308.2 | 1308.3 | 1311.8 |
+| prefill ~16k tokens | 1315.0 | 1312.4 | 1312.0 |
+| decode after a 1,656-token prompt | 95.9 | 95.8 | 98.0 |
+| decode after a 12,420-token prompt | 80.5 | 80.6 | 86.0 |
+
+- Text: the merge gives the same long-prompt summaries as live at both sizes; d2eb8f155 gives the
+  same at 1,656 tokens and parts at char 614/1385 at 12,420 (the attention sum order changes).
+  Short decodes part from live where live's own reps part (char 404 etc., the FP32 partial order).
+- Strict no-slower (tolerance 0): both candidates FAIL on at least one row, every gap within the
+  run-to-run spread (live's own two 1-request reps differ by 5%).
+- `NINFER_VOLTA_QPN=0` under TP does not start: "text/layers/0 verify tensor-parallel columns=4:
+  fp8 linear: unsupported shape". The parent's sm_70 routes have no TP share shapes, so per-op A/B
+  of those routes under TP needs their share shapes added first.
+- The GPU tests did not launch (the test name was passed to docker before the image); session 2
+  (`s2.sh`) reran them.
+- Live restored to merged-dense-tp, live-check PASS (1 request 105.1, 4 requests 227.2 total).
+
+## Session 2 (2026-11-28 13:18-13:58, `rebase-probe/logs/*-s2-*`): GPU tests at 1991181a0
+
+All pass: `ninfer_qwen3_5_stages_real_test` with `NINFER_TEST_TENSOR_PARALLEL_ONLY=1` (TP two ranks,
+eager, uneven FFN split, MTP: short, long, continuation and exact repeat identical),
+`ninfer_softmax_attention_test` (with the new 12/2 tensor-core verify cases),
+`ninfer_multi_gpu_test`, `ninfer_artifact_selection_test`. Live restored, live-check PASS.
+
+## Go-live decision (2026-11-28 14:02)
+
+The rule is strict no-slower vs 41a96fdc8 (`golive-compare.py`, tolerance 0). Neither 0cfbc07bc nor
+d2eb8f155 passes, so this branch did not go live. Per the user's catalog decision the live
+`merged-dense-tp` went to 6 lanes x 131072 with `NINFER_TP_EMBEDDING_HOST=1` on
+`builds/merged-tp-076ab0c4d` (merged/tensor-parallel), via `rebase-probe/golive6.sh` +
+`catalog-6lane.py` (new build key `merged-tp-6lane`, new profile `ninfer-merged-tp-6lane`, the layout
+on it; `merged-tp` = 41a96fdc8 and `ninfer-merged-tp-4lane` kept for rollback).
+Startup: `KV 786,432 tokens, int8 | pages 12,288/12,288 | free 3.24 GiB`, `6 active + 6 extra device
+states`. Live-check PASS. Router slots A1-A6.
+
+Open: the gateway still admits 4 at once on A (`/status` lanes 4; a 6-request test ran 4 + queued
+2). `overlay()` in orca-router `control/startup.rs` never copies the running profile's lanes into
+`upstreams[card].lanes`, which stays at the static `router.json` value (A=4).
+
+## Defaults on this branch
+
+- `NINFER_SM70_VERIFY_ATTN_HMMA_TP` (12-head TC verify): on by default in code; measured +6.9%
+  decode after a 12k prompt, +2.1% at 1.6k, 1-request short decode within noise. Off reproduces
+  the merge's text exactly.
+- QPN prepack stays the default (the parent's sm_70 routes cannot run the TP share shapes).
+
+## Earlier
+
+The first attempt at GPU session 1 (`rebase-probe/s1.sh`, under `gpu.lock`) did not run: `switch-layout.sh cards-free`
 was refused by the router ("cards-free would leave no card serving"). No GPU work was done (logs
 in `rebase-probe/logs/old-s1-aborted`). The session now aborts and restores if the cards are not
 free.

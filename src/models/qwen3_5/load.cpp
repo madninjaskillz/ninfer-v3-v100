@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
 #include <vector>
 #include <string>
 #include <cstdlib>
@@ -56,7 +57,13 @@ void volta_prepack_weights(const std::vector<BoundWeight>& bound, bool reupload)
         for (const auto& part : skip) {
             skipped = skipped || weight.name.find(part) != std::string::npos;
         }
-        if (skipped) { continue; }
+        if (skipped) {
+            if (!reupload) {
+                std::fprintf(stderr, "volta qpn: %s keeps its artifact layout (NINFER_VOLTA_QPN_SKIP)\n",
+                             weight.name.c_str());
+            }
+            continue;
+        }
         for (const auto& part : weight.view.parts) {
             const WeightParent* parent = part.parent;
             if (parent == nullptr || !seen.insert(parent).second) { continue; }

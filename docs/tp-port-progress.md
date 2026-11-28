@@ -202,6 +202,30 @@ flags exchanges and the proposal split are opt-in and off). `merged-tp-good` sta
 - Optimisation stopped here at the user's request. Not done: upstream peer-write exchange, MTP
   layer FFN/attention split, removing the attention share's four row copies per layer.
 
+## Phase 4: KV sizing, Split-D prefill, MTP draft window (approved 2026-11-27)
+
+Commits 1075553ff, d788ab4a2, 076ab0c4d; build `builds/merged-tp-076ab0c4d`. Results: session
+`tp-probe/p5-s1.sh` (one arm per `p5-one.sh`, logs `tp-probe/logs/*-p5-*`, `res-p5*.jsonl`).
+
+1. **Per-card KV sizing.** Automatic KV capacity already takes the smallest page count any rank
+   allows (`runtime/engine/kv_capacity.cpp`). Live it was not memory-bound at all: 524,288 tokens
+   is `--max-concurrency 4` x `--max-context 131072`, with 6.38 GiB still free on rank 0. Rank 0
+   (card A) is the binding card because, besides an equal KV share (attention divided by KV
+   heads), it alone holds the token embedding (1.27 GB), the whole output head (1.27 GB; the
+   proposal head selects from it), MTP (0.45 GB) and Vision (0.30 GB).
+   - Rank 0's share of the divided head is now a row prefix of the whole head it holds anyway
+     (0.70 GB at 0.55/0.45), default; `NINFER_TP_HEAD_SHARE_COPY=1` restores the copy.
+   - `NINFER_TP_EMBEDDING_HOST=1`: the token table in pinned host memory (1.27 GB), opt-in.
+   - Int8 KV costs 1.08 MB per 64-token page per rank (16 attention layers x 2 KV heads x 528 B),
+     plus MTP's layer on rank 0.
+2. **Split-D prefill** (`NINFER_VOLTA_SPLITD=1`, opt-in): 1CatAI's D256 kernel via
+   fishlikeX/sm70-attn, vendored in `third_party/sm70_d256_splitd` (provenance there), wiring
+   adapted from taskeee/ninfer-v100-splitd-kernel. Both the 24-head and the 12-head TP share.
+3. **MTP draft window** (`NINFER_MTP_ATTENTION_WINDOW=auto|N`, opt-in), from iamwavecut/ninfer-all
+   554a0e680 + 286c234b0. Under TP the MTP layer is whole on rank 0, so the window is rank 0's.
+
+Results: pending the session.
+
 ## Resume
 
 Local clone: scratchpad `tp/`. Sync: `git push origin HEAD:refs/heads/tp-sync`, then in

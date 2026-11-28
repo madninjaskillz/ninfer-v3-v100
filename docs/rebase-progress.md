@@ -261,6 +261,34 @@ Context settings elsewhere (not changed):
   `max_model_len` / Strata `max_context`; the router's `/v1/models` and `/health` send neither),
   `autoCompactThreshold` 0.8, so compaction would start near 104,858 tokens, above 94,208.
 
+## `--adaptive-draft-tokens 3` (session 10, 2026-11-28 21:57-22:11, `rebase-probe/logs/*-s10-*`, `adres.jsonl`)
+
+Live DFlash2 config (6 x 94208) vs the same + `--adaptive-draft-tokens 3`, and rb6 (MTP3, 6 x 131072)
+as the reference; `adbench.py` (N concurrent distinct prompts, greedy, 384 tokens, total = sum of
+per-stream rates). One round only: stopped after round 1 because the adaptive arm never ran the narrow
+window.
+
+| total tok/s | DFlash2 (live) | + adaptive 3 | MTP3 (rb6) |
+|---|---|---|---|
+| code, 1 request | 169.2 | 169.3 | 126.1 |
+| code, 4 | 216.6 | 214.1 | 275.2 |
+| code, 6 | 138.3 | 135.8 | 294.0 |
+| prose, 1 | 97.4 | 97.4 | 96.4 |
+| prose, 4 | 127.1 | 128.3 | 217.3 |
+| prose, 6 | 80.4 | 80.5 | 231.7 |
+
+- Every request of the adaptive arm logged `K=3 in 0 rounds` (23 of 23), also 6-request prose at
+  24-31% acceptance. The engine started at 94,208 with the extra graphs.
+- Why: `DraftWindowSelector` (`program/speculative/draft_window_policy.h`) uses a prior cost ratio
+  K3/K7 = (1 + 4/32) / (1 + 8/32) = 0.9 (one lane on an RTX 3090) at every batch size until both
+  windows have 16 measured rounds at that batch size. At 0.9 plus the 5% switch margin the narrow
+  window wins only at a per-position acceptance rate below about 0.45, so it never runs and never gets
+  measured. On sm_70 TP at 6 lanes the real ratio is far lower (48 rows leave the QPN path; 24 do not).
+- Not live: 4 and 6 requests do not improve.
+- Fix candidate (not built): a batch-aware prior, e.g. the column cost scaled by the lane count
+  (1 + lanes x (K+1)/32): 0.9 at one lane (unchanged), 0.7 at six, so the narrow window gets tried
+  and its measured cost then decides.
+
 ## Defaults on this branch
 
 - `NINFER_SM70_VERIFY_ATTN_HMMA_TP` (12-head TC verify): on by default in code; measured +6.9%

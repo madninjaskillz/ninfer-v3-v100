@@ -340,6 +340,8 @@ private:
 
     void mtp_forward_stem(const Tensor& ids, const Tensor& hidden, const Tensor* input_embeddings,
                           Tensor& x, Tensor& ah);
+    void window_mtp_attention(PagedKVBatchLayerView& view, Tensor& table_rows, Tensor& positions,
+                              const Tensor& valid_columns);
     void mtp_forward_tail(Tensor& x, const Tensor& ah, const Tensor& positions,
                           const Tensor& rope_positions,
                           ops::CausalAttentionExecutionEnvelope envelope, Tensor& mtp_hidden);

@@ -1,5 +1,6 @@
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/execution/text.h"
+#include "models/qwen3_5/execution/mtp_attention_window.h"
 #include "models/qwen3_5/execution/attention.h"
 #include "models/qwen3_5/execution/gdn.h"
 #include "models/qwen3_5/execution/linear.h"
@@ -18,6 +19,7 @@
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/program/vision_control.h"
 #include "ninfer/ops/argmax.h"
+#include "ninfer/ops/paged_kv_window.h"
 #include "ninfer/ops/attention_key_mass.h"
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/causal_conv1d_silu.h"
@@ -333,6 +335,27 @@ void TextContext::mtp_forward_stem(const Tensor& ids, const Tensor& hidden,
     ops::rmsnorm(x, mtp_->input_norm, config_.rms_norm_eps, true, ah, s);
 }
 
+// The MTP draft attends to one sink page and the newest window, so its read stops growing with
+// the context; target verification keeps full attention and alone decides what is committed. The
+// K/V rows the draft appends land in their own pages through the windowed table. The MTP layer
+// runs whole on rank 0 under tensor parallelism, so this is rank 0's cache there too.
+void TextContext::window_mtp_attention(PagedKVBatchLayerView& view, Tensor& table_rows,
+                                       Tensor& positions, const Tensor& valid_columns) {
+    const auto window = workspace::paged_kv_window(work_, view.block_tables.ne[0], positions.ne[0],
+                                                   table_rows.ne[0]);
+    Tensor tables     = window.tables;
+    Tensor rows       = window.rows;
+    Tensor shifted    = window.positions;
+    const auto config = execution::mtp_attention_window();
+    ops::paged_kv_window_rows(view.block_tables, table_rows, positions, valid_columns, 1,
+                              static_cast<std::int32_t>(config.keys),
+                              static_cast<std::int32_t>(config.from), tables, rows, shifted,
+                              ctx_.stream);
+    view.block_tables = tables;
+    table_rows        = rows;
+    positions         = shifted;
+}
+
 void TextContext::mtp_forward_tail(Tensor& x, const Tensor& ah, const Tensor& positions,
                                    const Tensor& rope_positions,
                                    ops::CausalAttentionExecutionEnvelope envelope,
@@ -388,22 +411,32 @@ void TextContext::mtp_forward_tail(Tensor& x, const Tensor& ah, const Tensor& po
                                         dimension(config_.attention->num_attention_heads), width,
                                         active_sequence_batch_});
         Tensor position_batch = positions.view({width, active_sequence_batch_});
+        Tensor table_rows     = *active_backend_kv_table_rows_;
+        auto view             = batch_mtp_kv_->batch_layer_view(0);
+        if (execution::mtp_attention_window().keys != 0) {
+            window_mtp_attention(view, table_rows, position_batch, *active_valid_columns_);
+        }
         ops::causal_softmax_attention(
-            q_batch, k_batch, v_batch, position_batch, *active_valid_columns_,
-            *active_backend_kv_table_rows_,
+            q_batch, k_batch, v_batch, position_batch, *active_valid_columns_, table_rows,
             {dimension(config_.attention->head_dim),
              dimension(config_.attention->num_attention_heads),
              dimension(config_.attention->num_key_value_heads)},
             static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
-            batch_mtp_kv_->batch_layer_view(0), envelope, work_, a_batch, ctx_.execution_view());
+            view, envelope, work_, a_batch, ctx_.execution_view());
     } else {
+        Tensor position_rows = positions.view({T, 1});
+        Tensor table_rows    = io_.backend_kv_table_row;
+        auto view            = batch_mtp_kv_->batch_layer_view(0);
+        if (execution::mtp_attention_window().keys != 0) {
+            window_mtp_attention(view, table_rows, position_rows, Tensor{});
+        }
         ops::causal_softmax_attention(
-            qn, kn, v, positions, Tensor{}, io_.backend_kv_table_row,
+            qn, kn, v, position_rows.view({T}), Tensor{}, table_rows,
             {dimension(config_.attention->head_dim),
              dimension(config_.attention->num_attention_heads),
              dimension(config_.attention->num_key_value_heads)},
             static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
-            batch_mtp_kv_->batch_layer_view(0), envelope, work_, a, ctx_.execution_view());
+            view, envelope, work_, a, ctx_.execution_view());
     }
     ops::sigmoid_mul(gate, a, s);
 

@@ -1,4 +1,5 @@
 #include "models/qwen3_5/execution/attention.h"
+#include "models/qwen3_5/execution/mtp_attention_window.h"
 #include "models/qwen3_5/execution/rotation.h"
 #include "models/qwen3_5/execution/ffn.h"
 #include "models/qwen3_5/execution/lora.h"
@@ -643,6 +644,10 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         scratch(layout, execution::mtp_projection_workspace_bytes(parameters.mtp->projection,
                                                                   tokens, tokens));
         (void)workspace::mtp_attention_results(layout, config, tokens);
+        if (execution::mtp_attention_window().keys != 0) {
+            (void)workspace::paged_kv_window(
+                layout, static_cast<std::int32_t>(page_count(plan.capacity)), tokens, 1);
+        }
         scratch(layout, ops::causal_softmax_attention_workspace_capacity_bytes(
                             {dimension(config.attention->head_dim),
                              dimension(config.attention->num_attention_heads),
@@ -789,6 +794,11 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 scratch(layout, execution::mtp_projection_workspace_bytes(
                                     parameters.mtp->projection, tokens, tokens));
                 (void)workspace::mtp_attention_results(layout, config, tokens);
+                if (execution::mtp_attention_window().keys != 0) {
+                    (void)workspace::paged_kv_window(
+                        layout, static_cast<std::int32_t>(page_count(plan.capacity)), width,
+                        batch);
+                }
                 scratch(layout,
                         ops::causal_softmax_attention_workspace_capacity_bytes(
                             {dimension(config.attention->head_dim),
@@ -1209,6 +1219,11 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         if (options.speculative.draft_tokens == 0 ||
             options.speculative.draft_tokens > kMtpDecodeMaximumDrafts) {
             throw std::invalid_argument("MTP draft window must be in [1,15]");
+        }
+        if (execution::mtp_attention_window().keys != 0 &&
+            execution::mtp_attention_window().keys < options.speculative.draft_tokens + 1) {
+            throw std::invalid_argument(
+                "NINFER_MTP_ATTENTION_WINDOW must hold at least draft_tokens + 1 keys");
         }
         break;
     case SpeculativeBackend::DSpark:

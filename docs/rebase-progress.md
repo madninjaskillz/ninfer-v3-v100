@@ -310,6 +310,25 @@ Two interleaved rounds (r1 df1, mt1, dftp, mttp; r2 reversed); the rounds agree 
   125.8 / 70.7 alone and the same with both busy, so 2 requests total code 266.0, prose 149.6.
 - Not live (measurement only).
 
+## Idle slots: two one-card DFlash2 copies, 3 requests (session 12, 2026-11-28 23:05-23:13, `logs/*-s12-*`, `slots12.jsonl`)
+
+DFlash2 K7 + n-gram 15 (build 49a3473d4), card A and card B each their own server, 3 requests started
+together (`multi.py`, barrier, greedy, 384 tokens, per-request decode rate). X = A 2 lanes + B 2 lanes;
+Y = A 2 lanes + B 1 lane. Card A's server stayed up throughout; card B restarted between X and Y.
+Order X, Y, Y, X.
+
+| tok/s: A requests / B requests = total | code r1 | code r2 | prose r1 | prose r2 |
+|---|---|---|---|---|
+| X, A2 + B1 | 80.3, 71.1 / 92.7 = 244.1 | 86.1, 71.1 / 92.9 = 250.1 | 50.2, 45.2 / 58.3 = 153.7 | 50.2, 46.3 / 58.3 = 154.7 |
+| Y, A2 + B1 | 86.1, 71.1 / 92.7 = 249.8 | 86.1, 71.1 / 92.9 = 250.1 | 49.9, 44.7 / 58.3 = 152.9 | 48.9, 45.2 / 58.2 = 152.3 |
+| X, A1 + B2 | 140.2 / 58.0, 56.3 = 254.4 | 140.1 / 57.3, 59.1 = 256.5 | 78.8 / 37.6, 37.3 = 153.7 | 78.7 / 37.6, 37.4 = 153.7 |
+
+- Card B's single request runs the same with 2 lanes configured as with 1 (code 92.7-92.9, prose
+  58.2-58.3): an idle configured lane costs no speed. The spread between X and Y totals comes from card A
+  (its first code request 80.3 once, 86.1 otherwise), whose server did not change.
+- Context per lane: 2 lanes 61,440 each (KV 122,880); 1 lane 122,880 (KV 122,880, runtime 7.37 vs
+  8.67 GiB, free 3.16 GiB; larger was not tried). The idle lane costs half the context.
+
 ## Defaults on this branch
 
 - `NINFER_SM70_VERIFY_ATTN_HMMA_TP` (12-head TC verify): on by default in code; measured +6.9%

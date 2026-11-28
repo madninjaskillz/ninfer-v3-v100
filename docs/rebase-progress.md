@@ -232,6 +232,35 @@ vs 3.2). The batched loss on this bench is DFlash2's round costing 2-3x for abou
 KV at 0.5/0.5 (DFlash2 K7 + n-gram 15, `mem-s7-df2-50.txt`): 613,504 tokens (pages 9,586/12,288,
 free 5.08 GiB, still bound by stage 0), vs 581,376 at 0.55/0.45. Short of 786,432 by 22%: not recovered.
 
+## Live: DFlash2 (2026-11-28 21:09, user choice)
+
+The user chose DFlash2 for the single-agent gain, accepting the smaller context and the weaker 4-6
+request totals. `golive-df2.sh merged-rebase-49a3473d4 94208` (`catalog-df2.py`; run dir
+`rebase-probe/golive/run-20261128-210546`):
+
+- Profile `ninfer-merged-tp-df2`, build key `merged-tp-df2` = `builds/merged-rebase-49a3473d4`:
+  `--spec dflash2 --draft-tokens 7 --ngram-draft-tokens 15 --lm-head-draft`, `--max-context 94208`,
+  6 lanes / 6 device-state slots, 0.55/0.45, `NINFER_TP_EMBEDDING_HOST=1`, vision. Layout
+  `merged-dense-tp` uses it.
+- Context 94,208 = 23 x 4096, the largest multiple of 4096 with 6 x context <= 581,376 (the KV DFlash2
+  left at 131072). Startup: `KV 565,248 tokens, int8, auto | pages 8,832/8,832 | runtime 17.5 GiB |
+  free 5.34 GiB`, bound by stage 0 = exactly 6 x 94,208.
+- live-check PASS (alias results as before: `qwen3.8-flash-next-b` 503, `dense-pi`/`dense-pi-abl` 400
+  were the same in the 20:53 check). `/status` A lanes 6; registry slots A1-A6.
+- 6 concurrent chats through :8010: all six started at 21:09:54.73-.74 (all admitted), all 200.
+- Code prompt, 1 request through :8010, 400 tokens: 147.9 / 158.9 tok/s end to end; server decode
+  162.4 tok/s, DFlash2 accepted 62.8%.
+- Rollback (one step): layout `merged-dense-tp` back on profile `ninfer-merged-tp-rb6` (MTP 3,
+  6 x 131072), e.g. `apply-catalog.sh golive/live-before-20261128-210546.toml`, then
+  `switch-layout.sh cards-free` and `merged-dense-tp`.
+
+Context settings elsewhere (not changed):
+- Router `router.json` advertises `max_input_tokens` 65,536 for the deployments (under 94k).
+- Catalog `engines.ninfer.max_context = 131072` (engine default; the profile sets 94,208).
+- OpenOrca `~/.openorca/config.json`: `context.contextWindowSize` 131072, auto-detect on (reads
+  `max_model_len` / Strata `max_context`; the router's `/v1/models` and `/health` send neither),
+  `autoCompactThreshold` 0.8, so compaction would start near 104,858 tokens, above 94,208.
+
 ## Defaults on this branch
 
 - `NINFER_SM70_VERIFY_ATTN_HMMA_TP` (12-head TC verify): on by default in code; measured +6.9%

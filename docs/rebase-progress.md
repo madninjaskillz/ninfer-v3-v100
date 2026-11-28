@@ -189,6 +189,49 @@ One arm each at the live 6-lane config (131072, `--device-state-slots 6`,
 - KV falls short of 6 x 131072 by 23-26% (drafter state and wider round workspace on rank 0).
 - Not live: the 6-request total collapses.
 
+## DFlash2 batched profile (sessions 7-9, 2026-11-28 20:33-20:54, `rebase-probe/logs/nsys/`)
+
+nsys 2024.6.2 (image `local/ninfer-3090-nsys:cuda12.8.1` = build image + `nsight-systems-cli`),
+`--trace=cuda,nvtx --cuda-graph-trace=node`, one capture per essay decode window (`tpbench.py --dec N`,
+384 tokens each) at the live 6-lane config, 0.55/0.45. Scripts `s9.sh`, `kern.py`, `cats.py`. Profiler
+cost is small: MTP3 6 requests 226.8 under nsys vs 225-236 unprofiled. Rounds = `recurrent_fold_kernel`
+launches; tokens/round = total tok/s x wall ms/round (derived).
+
+GPU ms per round, rank 0 (card A):
+
+| | MTP3 n1 | DF2 n1 | MTP3 n4 | DF2 n4 | MTP3 n6 | DF2 n6 |
+|---|---|---|---|---|---|---|
+| total tok/s (this capture) | 87.0 | 90.5 | 207.1 | 131.3 | 226.8 | 80.5 |
+| wall ms / round | 30.4 | 35.7 | 48.9 | 89.6 | 66.3 | 203.3 |
+| verify linears, QPN/dp4a | 18.05 | 19.93 | 28.60 | 46.80 | 39.75 | 15.23 |
+| verify linears, FP16 dequant + cuBLAS | - | - | - | - | - | 111.33 |
+| drafter forward (rank 0 only) | 1.20 | 4.17 | 1.31 | 11.77 | 1.36 | 30.82 |
+| DFlash2 candidate top-k (`q4_m64_linear_topk`) | - | <0.5% | - | 6.84 | - | 9.40 |
+| TP exchanges (reduce) | 1.78 | 2.81 | 5.13 | 9.15 | 7.26 | 13.13 |
+| GDN record/fold/recurrent | 1.35 | 1.74 | 2.51 | 3.31 | 3.41 | 3.64 |
+| verify attention | 1.21 | 1.14 | 1.58 | 1.89 | 1.90 | 2.50 |
+| sampling + acceptance | <0.5% | <0.5% | <0.5% | <0.5% | <0.5% | <0.5% |
+| rank 1 busy ms / round | 24.3 | 27.8 | 40.5 | 65.3 | 55.9 | 150.6 |
+
+Per-request essay acceptance in the DFlash2 server log: 24-32%.
+
+Causes, 6 requests (share of the 203 ms DFlash2 round):
+1. **Verify linears fall off the QPN fast path: 111 ms, 55%.** 6 x (1+7) = 48 rows > 32
+   (`kNvfp4VoltaQpnMaxTokens`, `kFp8VoltaQpnMaxTokens`, `kWideMinT = 33` in `ops/volta_dense*`), so every
+   NVFP4/FP8 linear goes dequant-to-FP16 + cuBLAS (29,440 dequant launches = 29,440 GEMMs). At 4 requests
+   (32 rows) it stays on QPN, which is why n4 only loses 38%.
+2. **Drafter forward, rank 0 only: 31 ms, 15%** (its linears `q8_a16_mma` + attention + context KV), and
+   rank 1 idles for it (busy 151 of 203 ms).
+3. **TP exchanges 13 ms (6.5%) and candidate top-k 9.4 ms (4.6%)**, both scale with rows.
+   Not causes: verify attention (1.2%, the hmma kernel; the 9-16 chunked fallback barely runs) and
+   sampling/acceptance (<0.5%).
+
+Tokens per round on essay prose barely change: n6 MTP3 ~15.0, DFlash2 ~16.4 (n4 10.1 vs 11.8; n1 2.6
+vs 3.2). The batched loss on this bench is DFlash2's round costing 2-3x for about the same tokens.
+
+KV at 0.5/0.5 (DFlash2 K7 + n-gram 15, `mem-s7-df2-50.txt`): 613,504 tokens (pages 9,586/12,288,
+free 5.08 GiB, still bound by stage 0), vs 581,376 at 0.55/0.45. Short of 786,432 by 22%: not recovered.
+
 ## Defaults on this branch
 
 - `NINFER_SM70_VERIFY_ATTN_HMMA_TP` (12-head TC verify): on by default in code; measured +6.9%

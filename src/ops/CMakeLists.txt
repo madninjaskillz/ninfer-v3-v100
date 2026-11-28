@@ -37,6 +37,16 @@ if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
       INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/third_party/llama_cpp_fattn"
       COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda;-diag-suppress=940>")
   include("${CMAKE_CURRENT_LIST_DIR}/volta_dense_sources.cmake")
+  # The opt-in Split-D prompt route (NINFER_VOLTA_SPLITD=1) drives the vendored 1CatAI D256
+  # kernel (third_party/sm70_d256_splitd), written in CuTe: it sees that directory and the
+  # CUTLASS headers, scoped to its one translation unit.
+  target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/launcher/gqa_attention_volta_splitd.cu")
+  set_source_files_properties(
+    "${CMAKE_CURRENT_LIST_DIR}/launcher/gqa_attention_volta_splitd.cu"
+    TARGET_DIRECTORY ninfer_ops
+    PROPERTIES
+      INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/third_party/sm70_d256_splitd;${NINFER_CUTLASS_DIR}/include"
+      COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda;-diag-suppress=940>")
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/attention_key_mass/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/attn_input_proj/sources.cmake")

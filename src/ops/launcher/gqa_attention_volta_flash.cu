@@ -41,6 +41,18 @@
 #include <stdexcept>
 
 namespace ninfer::ops::detail {
+
+// The opt-in sm_70 D256 Split-D route (gqa_attention_volta_splitd.cu, NINFER_VOLTA_SPLITD=1).
+// `volta_splitd_usable` decides once per call; a block call returning false stays on the
+// llama.cpp kernel below.
+bool volta_splitd_requested();
+bool volta_splitd_usable(const void* positions, int width, int base, int heads,
+                         cudaStream_t stream);
+template <typename Geometry>
+bool volta_splitd_block(const void* q_bf16, const void* k_f16, const void* v_f16, int rows,
+                        int kv_len, int kv_offset, float scale, bool int8_q, void* out_bf16,
+                        cudaStream_t stream);
+
 namespace {
 
 // Spelled out rather than taken from gqa_attention_decode.cuh's kGqaHeadDim:
@@ -645,9 +657,23 @@ void volta_flash_launch_impl(const Tensor& q, const Tensor& k, const Tensor& v,
     //    below kVoltaFlashMinimumWidth.
     const std::int32_t base = n_kv_total - width;
     const bool masked       = valid_ptr != nullptr;
+    // Split-D: unmasked calls whose columns sit at contiguous tail positions (checked once).
+    const bool splitd = volta_splitd_requested() && !masked && q_block_tokens <= 1024 &&
+                        volta_splitd_usable(position_ptr, width, base, kQHeads, stream);
     for (std::int32_t begin = 0; begin < width; begin += q_block_tokens) {
         const std::int32_t tokens = std::min(q_block_tokens, width - begin);
         const std::int32_t n_kv   = masked ? n_kv_alloc : round_up_keys(base + begin + tokens);
+        if (splitd &&
+            volta_splitd_block<Geometry>(
+                static_cast<const __nv_bfloat16*>(q.data) +
+                    static_cast<std::int64_t>(begin) * kQHeads * kHeadDim,
+                k_gathered.data, v_gathered.data, tokens, n_kv, base + begin, scale,
+                cache.storage == KvCacheStorage::Int8Group64,
+                static_cast<__nv_bfloat16*>(out.data) +
+                    static_cast<std::int64_t>(begin) * kQHeads * kHeadDim,
+                stream)) {
+            continue;
+        }
         const std::int32_t rows_padded =
             ((tokens + kVoltaFlashMaskRowPad - 1) / kVoltaFlashMaskRowPad) * kVoltaFlashMaskRowPad;
 

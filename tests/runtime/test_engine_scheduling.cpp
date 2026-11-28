@@ -7,6 +7,7 @@
 
 #include "runtime/fake_engine.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -20,6 +21,12 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <timeapi.h>
+#pragma comment(lib, "winmm.lib")
+#endif
 
 namespace {
 
@@ -254,7 +261,7 @@ public:
         std::ostringstream out;
         const char* names[] = {"Bind",   "Restore",     "Prefill", "Decode",  "PauseStart",
                                "PauseDone", "Finish",   "Abort",   "EnableLossy", "Scout",
-                               "ScoutEnd"};
+                               "ScoutEnd", "Reclaim"};
         for (const Event& event : events()) {
             out << "  " << names[static_cast<int>(event.kind)] << " lane=" << event.lane
                 << " req=" << event.request << " tokens=" << event.tokens << " cap=" << event.cap
@@ -427,6 +434,18 @@ std::vector<std::size_t> decode_rounds_between_steps(const Rig& rig, std::uint64
     return gaps;
 }
 
+// The wall time of one fake decode round, as this host delivers it. The Program sleeps 1 ms per round,
+// which takes about 1.06 ms on Linux and about 1.8 ms on Windows even with a 1 ms timer period, so a
+// scenario that owes decode a number of milliseconds has to turn that into rounds with this.
+double decode_round_ms() {
+    constexpr int kSamples = 40;
+    const auto start       = Clock::now();
+    for (int sample = 0; sample < kSamples; ++sample) {
+        std::this_thread::sleep_for(std::chrono::microseconds(1000));
+    }
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count() / kSamples;
+}
+
 void test_decode_share_gives_the_stream_a_burst_per_step() {
     // A 1024-token step "takes" 112 ms; at 50% the Engine owes decode 112 ms, a 1 ms round at a time.
     // The debt follows the worker's wall clock (as the decode repayment does), so the fake step
@@ -440,9 +459,12 @@ void test_decode_share_gives_the_stream_a_burst_per_step() {
     (void)prompt.get();
     const auto gaps = decode_rounds_between_steps(shared, 2);
     require(gaps.size() == 3, "expected four prefill steps\n" + shared.dump());
+    // At least 60 ms of decode between steps (54% of the 112 ms owed), whatever the round length.
+    const auto needed = std::max<std::size_t>(1, static_cast<std::size_t>(60.0 / decode_round_ms()));
     for (const std::size_t rounds : gaps) {
-        require(rounds >= 60, "a 50% share ran only " + std::to_string(rounds) +
-                                   " decode rounds between steps\n" + shared.dump());
+        require(rounds >= needed, "a 50% share ran only " + std::to_string(rounds) +
+                                      " decode rounds between steps, fewer than the " +
+                                      std::to_string(needed) + " that 60 ms takes\n" + shared.dump());
     }
     require(shared.core().runtime_stats().deferred_prefill_turns > 150,
             "deferred turns were not counted");
@@ -697,6 +719,42 @@ void test_the_fit_answer_is_not_asked_without_the_flag() {
     require(finished(long_result) && finished(short_result), "a request did not finish\n" + rig.dump());
     require(rig.core().runtime_stats().admission_fit_deferrals == 0,
             "the fit check ran with the flag off");
+}
+
+// A full context cache holds a newcomer's admission for several reclaim steps (one demotion each,
+// through the cache's ordinary reclaim). Each step changes the cache and asks for another admission
+// check; the admission keeps its decision and returns, so the resident decodes a round between
+// steps instead of standing still until the newcomer is in. Back to back, steps that each took
+// seconds on a full Host tier held decode at 0 tok/s for minutes.
+void test_admission_reclaim_steps_let_a_resident_decode_between_them() {
+    constexpr std::size_t kSteps = 6;
+    Rig rig({.chunk = 256, .lanes = 2});
+    auto resident = rig.run(1, 100, 400);
+    require(rig.wait_for([&] { return !rig.events_of(1, Event::Kind::Decode).empty(); }),
+            "the resident did not start decoding\n" + rig.dump());
+    rig.program().set_admission_reclaim_steps(kSteps);
+    auto newcomer = rig.run(2, 100, 3);
+    require(finished(newcomer) && finished(resident), "a request did not finish\n" + rig.dump());
+    const auto events = rig.events();
+    std::vector<std::size_t> steps;
+    std::optional<std::size_t> bind;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+        if (events[i].kind == Event::Kind::Reclaim) { steps.push_back(i); }
+        if (events[i].kind == Event::Kind::Bind && events[i].request == 2) { bind = i; }
+    }
+    require(steps.size() == kSteps,
+            "the newcomer's shortage did not take its reclaim steps\n" + rig.dump());
+    require(bind && *bind > steps.back(),
+            "the newcomer bound before its shortage was reclaimed\n" + rig.dump());
+    for (std::size_t k = 1; k < steps.size(); ++k) {
+        require(std::any_of(events.begin() + static_cast<std::ptrdiff_t>(steps[k - 1]),
+                            events.begin() + static_cast<std::ptrdiff_t>(steps[k]),
+                            [](const Event& event) {
+                                return event.kind == Event::Kind::Decode && event.request == 1;
+                            }),
+                "two reclaim steps ran back to back while a resident was ready to decode\n" +
+                    rig.dump());
+    }
 }
 
 // --admission-affinity on the real worker loop with nothing held on the device (the fake keeps no
@@ -2491,6 +2549,15 @@ void test_a_token_outside_the_vocabulary_ends_only_its_request() {
 }
 
 int main() {
+#ifdef _WIN32
+    // The fake Program sleeps 1 ms per decode step and the scenarios budget seconds of wall time on
+    // that. Windows' default timer tick is 15.6 ms, so a 1 ms sleep takes 15.5 ms, a 3,000-token
+    // request needs 47 s instead of 3 s, and the 30 s waits time out. Ask for 1 ms for this process.
+    struct TimerResolution {
+        TimerResolution() { timeBeginPeriod(1); }
+        ~TimerResolution() { timeEndPeriod(1); }
+    } timer_resolution;
+#endif
     int failures = 0;
     const auto run = [&](const char* name, void (*test)()) {
         try {
@@ -2529,6 +2596,8 @@ int main() {
     run("a long newcomer does not displace a long prefill",
         test_a_long_newcomer_does_not_displace_a_long_prefill);
     run("a prefill with little left is not paused", test_a_prefill_with_little_left_is_not_paused);
+    run("admission reclaim steps let a resident decode between them",
+        test_admission_reclaim_steps_let_a_resident_decode_between_them);
     run("affinity without a held prefix keeps FIFO",
         test_affinity_without_a_held_prefix_keeps_fifo);
     run("backlog gauge tracks queued and resident prefill",

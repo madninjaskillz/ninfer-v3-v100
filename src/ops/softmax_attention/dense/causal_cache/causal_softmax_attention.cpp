@@ -28,6 +28,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -321,9 +323,31 @@ constexpr std::array<std::uint32_t, 11> kH16PromptKeysRk4v4{0,   288, 288, 352, 
 constexpr std::array<std::uint32_t, 11> kH16PromptKeysInt8{128, 512,  512,  512,  512, 640,
                                                            704, 1056, 1056, 1056, 1056};
 
+// sm_70: the FA2 prompt kernel runs Ampere mma.sync, which Volta emulates. For the 16-head
+// geometry (Qwen3.6-35B-A3B) a verify-width launch therefore keeps the small-T routes below at
+// every key count (the limits above are the 3090's): DFlash K7 (W = 8) at ~340 keys spent 3.67 ms
+// a round in the prompt kernel, and the rounds of W = 7-8 got 8-10% shorter without it. The 24-head
+// geometry (Qwen3.8-27B) measured neutral either way and keeps its limits.
+// NINFER_SM70_VERIFY_PROMPT_ATTN=1 restores the prompt route.
+bool sm70_verify_prompt_attention(std::int32_t q_heads) {
+#if defined(NINFER_SM70)
+    static const bool restored = [] {
+        const char* value = std::getenv("NINFER_SM70_VERIFY_PROMPT_ATTN");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    return q_heads != 16 || restored;
+#else
+    (void)q_heads;
+    return true;
+#endif
+}
+
 std::uint32_t int8_family_prompt_keys(std::int32_t q_heads, std::int32_t width,
                                       KvCacheStorage storage) {
-    if (width < 6 || width > kMaximumVerifyTokens || q_heads == 12) { return 0; }
+    if (width < 6 || width > kMaximumVerifyTokens || q_heads == 12 ||
+        !sm70_verify_prompt_attention(q_heads)) {
+        return 0;
+    }
     const bool rk4v4 = storage == KvCacheStorage::RotatedLloyd4KeyInt4Value;
     const auto& limits =
         q_heads == 24 ? (rk4v4 ? kH24PromptKeysRk4v4 : kH24PromptKeysInt8)
@@ -406,16 +430,31 @@ struct SmallTWorkspace {
 
 #if defined(NINFER_SM70)
 // The prompt route on sm_70 (launch.h, kVoltaFlash*): FP16 tensor-core flash attention where the
-// INT8 prompt kernel would run emulated mma. One sequence, the two shipped geometries, INT8 G64 KV,
-// every width past the verify widths (graph profiles, which count kernel nodes per route, never
-// reach it).
+// INT8-family prompt kernel would run emulated mma. One sequence, the two shipped geometries, INT8
+// G64, rk8v4 or rk4v4 KV, every width past the verify widths (graph profiles, which count kernel
+// nodes per route, never reach it). The packed codings (rk8v4, rk4v4) take it unless
+// NINFER_SM70_FLASH_PACKED_KV=0, which keeps the emulated FA2 prompt kernel for them.
 static_assert(detail::kVoltaFlashMinimumWidth == kMaximumVerifyTokens + 1);
+bool volta_flash_packed_kv_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NINFER_SM70_FLASH_PACKED_KV");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
 bool volta_flash_route_possible(std::int32_t q_heads, std::int32_t width, std::int32_t batch_size,
                                 KvCacheStorage cache_storage) {
     // The two geometries the launcher instantiates (geometry.cuh: CausalD256H24Kv4,
     // CausalD256H16Kv2), by query heads.
+    // q_heads == 12 is a tensor-parallel rank's share of the 24-head geometry (CausalD256H12Kv2),
+    // instantiated for the INT8 G64 cache only.
     const bool supported_geometry = q_heads == 24 || q_heads == 16 || q_heads == 12;
-    return supported_geometry && batch_size == 1 && cache_storage == KvCacheStorage::Int8Group64 &&
+    const bool packed = cache_storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
+                        cache_storage == KvCacheStorage::RotatedLloyd4KeyInt4Value;
+    const bool supported_storage = cache_storage == KvCacheStorage::Int8Group64 ||
+                                   (packed && q_heads != 12 && volta_flash_packed_kv_enabled());
+    return supported_geometry && batch_size == 1 && supported_storage &&
            width >= detail::kVoltaFlashMinimumWidth;
 }
 
@@ -490,7 +529,7 @@ void launch_chunked_small_t(const Tensor& q, const Tensor& k, const Tensor& v,
                             const Tensor& positions, const Tensor& valid_columns,
                             const Tensor& table_rows, float scale, PagedKVBatchLayerView cache,
                             CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,
-                            Tensor& out, cudaStream_t stream) {
+                            Tensor& out, DeviceExecutionView execution) {
     for (std::int32_t begin = 0; begin < q.ne[2];
          begin += causal_attention_chunk_tokens(q.ne[1], q.ne[2], q.ne[3], cache.storage,
                                                         envelope)) {
@@ -499,12 +538,13 @@ void launch_chunked_small_t(const Tensor& q, const Tensor& k, const Tensor& v,
                                              q.ne[2] - begin);
         auto chunk_scope          = workspace.scope();
         const std::int32_t splits = detail::causal_attention_split_capacity(
-            q.ne[1], count, cache.storage, envelope, q.ne[3]);
+            q.ne[1], count, cache.storage, envelope, q.ne[3], execution.multiprocessor_count);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[1], count, splits, q.ne[3]);
         detail::causal_attention_small_t_launch(q, k, v, positions, valid_columns, table_rows,
-                                                scale, cache, envelope, begin, count, partial.acc,
-                                                partial.m, partial.l, out, stream);
+                                                scale, cache, envelope, begin, count,
+                                                execution.multiprocessor_count, partial.acc,
+                                                partial.m, partial.l, out, execution.stream);
     }
 }
 
@@ -543,7 +583,13 @@ CausalAttentionRoute causal_attention_resolve_route(std::int32_t q_heads, std::i
     // ~2.1K keys, an MTP5 verify (T=6): 328 us -> three chunks of 54 us (nsys; see
     // causal_attention_chunk_tokens). A batch of verify rows (two lanes of MTP3: B=2, T=4) does
     // the same per row.
+    //
+    // Unless the FP16 tensor-core verify kernel takes the width (small_t_i8_hmma.cuh): then it is
+    // one small-T launch that reads the cache once.
     if (int8_family && width > kVoltaVerifyChunkTokens && width <= kMaximumVerifyTokens) {
+        if (causal_sm70_verify_hmma(q_heads, width, storage, envelope.max_visible_keys)) {
+            return CausalAttentionRoute::SmallT;
+        }
         return CausalAttentionRoute::ChunkedSmallT;
     }
 #endif
@@ -643,7 +689,7 @@ std::size_t causal_softmax_attention_workspace_capacity_bytes(
     };
     const auto chunk_capacity = [&](std::int32_t width) {
         const std::int32_t splits = detail::causal_attention_split_capacity(
-            q_heads, width, cache_storage, envelope, batch_size);
+            q_heads, width, cache_storage, envelope, batch_size, execution.multiprocessor_count);
         WorkspaceLayoutBuilder layout;
         (void)allocate_small_t_workspace(layout, q_heads, width, splits, batch_size);
         return layout.peak_bytes(1);
@@ -734,6 +780,11 @@ CausalAttentionLaunchShape causal_softmax_attention_launch_shape(
     // and part of the route, and a launch that splits its keys adds the merge kernel.
     CausalAttentionLaunchShape shape{.route = static_cast<std::uint32_t>(route), .kernel_nodes = 2U};
 #if defined(NINFER_SM70)
+    if (route == detail::CausalAttentionRoute::SmallT &&
+        detail::causal_sm70_verify_hmma(geometry.query_heads, tokens, cache_storage,
+                                        envelope.max_visible_keys)) {
+        shape.route |= 1U << 19U; // the tensor-core verify kernel (its own split capacity)
+    }
     if (route == detail::CausalAttentionRoute::Prompt &&
         volta_flash_route_possible(geometry.query_heads, tokens, batch_size, cache_storage)) {
         shape.route |= 1U << 18U;
@@ -822,17 +873,17 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
 #endif
     if (route == detail::CausalAttentionRoute::ChunkedSmallT) {
         launch_chunked_small_t(q, k, v, positions, valid_columns, kv_table_rows, scale, cache,
-                               envelope, workspace, out, stream);
+                               envelope, workspace, out, execution);
         return;
     }
     if (route == detail::CausalAttentionRoute::SmallT) {
-        const std::int32_t splits =
-            detail::causal_attention_split_capacity(q.ne[1], width, cache.storage, envelope, batch);
+        const std::int32_t splits = detail::causal_attention_split_capacity(
+            q.ne[1], width, cache.storage, envelope, batch, execution.multiprocessor_count);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[1], width, splits, batch);
-        detail::causal_attention_small_t_launch(q, k, v, positions, valid_columns, kv_table_rows,
-                                                scale, cache, envelope, 0, width, partial.acc,
-                                                partial.m, partial.l, out, stream);
+        detail::causal_attention_small_t_launch(
+            q, k, v, positions, valid_columns, kv_table_rows, scale, cache, envelope, 0, width,
+            execution.multiprocessor_count, partial.acc, partial.m, partial.l, out, stream);
         return;
     }
     detail::causal_attention_prompt_launch(q, k, v, positions, valid_columns, kv_table_rows, scale,

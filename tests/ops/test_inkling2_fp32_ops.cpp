@@ -565,6 +565,78 @@ void test_attention(int window, int extent, int n, int chunk, const std::string&
     compare(label, std::vector<float>(got.begin() + static_cast<std::ptrdiff_t>(check_from) * qw, got.end()), want, 2e-6);
 }
 
+// A verification's columns straddling the split threshold (kSplitMinKeys): one call of 8 columns at positions
+// 506..513 over a ring already holding their keys gives each column the bits of its own one-column call, though
+// some columns split their keys and some do not. FP16 rings (global and windowed) and lowbit global rings, with the
+// start on the host and on the device.
+void test_split_threshold_columns() {
+    namespace ops = ninfer::ops;
+    struct KeepSeed {
+        std::uint32_t saved = seed_state;
+        ~KeepSeed() { seed_state = saved; }
+    } keep_seed;
+    seed_state = 0x51117e5U;
+    const int heads = 24, kvh = 8, d = 128, rel = 16, qw = heads * d, kvw = kvh * d, extent = 1024;
+    constexpr int kCols = 8, kStart = 506, kN = kStart + kCols;
+    static_assert(kStart + 1 <= ops::kSplitMinKeys && kN > ops::kSplitMinKeys, "the call must straddle the threshold");
+    for (const int kind : {0, 1, 2}) { // FP16 global, FP16 window 1024, lowbit k8v8 global
+        const bool lowbit = kind == 2;
+        const int window = kind == 1 ? 1024 : 0, capacity = kind == 1 ? window - 1 + kCols : kN;
+        auto q = randoms(qw * kN, -0.3F, 0.3F), r = randoms(heads * rel * kN), sink = randoms(heads * kN, -2, 2);
+        auto k = randoms(kvw * kN, -2.5F, 2.5F), v = randoms(kvw * kN), table = randoms(extent * rel, -0.5, 0.5);
+        Buf dq(q), dr(r), ds(sink), dk(k), dv(v), dt(table);
+        const std::int64_t krow = lowbit ? kvh * ops::lowbit_key_bytes(8) : 2 * kvw, vrow = lowbit ? kvh * ops::lowbit_value_bytes(8) : 2 * kvw;
+        ninfer::DeviceBuffer kring(static_cast<std::size_t>(krow) * capacity), vring(static_cast<std::size_t>(vrow) * capacity), doff(8);
+        Tensor tk = lowbit ? Tensor(kring.p, DType::U8, {static_cast<std::int32_t>(krow), capacity}) : Tensor(kring.p, DType::FP16, {kvw, capacity});
+        Tensor tv = lowbit ? Tensor(vring.p, DType::U8, {static_cast<std::int32_t>(vrow), capacity}) : Tensor(vring.p, DType::FP16, {kvw, capacity});
+        // Every position's keys and values into the rings (a windowed ring keeps the last capacity of them), the
+        // queries normalized (rotated for lowbit) in place.
+        for (int s = 0; s < kN; s += kCols) {
+            const int len = std::min(kCols, kN - s);
+            Tensor qt = dq.tensor({qw, kN}).slice(1, s, len), kt = dk.tensor({kvw, kN}).slice(1, s, len), vt = dv.tensor({kvw, kN}).slice(1, s, len);
+            ops::KvAppend ka{&tk, s, nullptr}, va{&tv, s, nullptr};
+            if (lowbit) { ka.quant = ops::kLowbitKeys8, va.quant = ops::kLowbitValues8; }
+            ops::HeadNormJob jobs[3];
+            jobs[0].x = &qt, jobs[0].head_dim = d, jobs[0].threshold = 1e30F, jobs[0].rotate = lowbit;
+            jobs[1].x = &kt, jobs[1].head_dim = d, jobs[1].threshold = 16.0F * std::sqrt(2.0F), jobs[1].append = &ka;
+            jobs[2].x = &vt, jobs[2].head_dim = d, jobs[2].unit_rms = true, jobs[2].eps = 1e-6F, jobs[2].append = &va;
+            ops::head_norms_fp32(jobs, nullptr);
+        }
+        const ops::RelativeBiasAttentionShape shape{heads, kvh, d, rel, window};
+        const std::size_t split_bytes = ops::relative_bias_attention_split_bytes(shape, kCols, capacity);
+        check(split_bytes > 0, "the threshold case has a split workspace");
+        Buf ws(split_bytes / 4), wide(static_cast<std::size_t>(qw * kCols)), single(static_cast<std::size_t>(qw * kCols));
+        const Tensor tws = ws.tensor({static_cast<std::int32_t>(split_bytes / 4)});
+        ninfer::DeviceBuffer counters(std::size_t(ops::kSplitMaxColumns) * heads * 4);
+        counters.fill(0);
+        auto* ctr = static_cast<std::int32_t*>(counters.p);
+        for (const bool device_start : {false, true}) {
+            const auto call = [&](int s, int len, Buf& out) {
+                if (device_start) {
+                    const std::int64_t position = s;
+                    check(cudaMemcpy(doff.p, &position, 8, cudaMemcpyHostToDevice) == cudaSuccess, "offset upload");
+                }
+                const std::int64_t* off = device_start ? static_cast<const std::int64_t*>(doff.p) : nullptr;
+                Tensor to = out.tensor({qw, kCols}).slice(1, s - kStart, len);
+                ops::relative_bias_sink_attention(shape, dq.tensor({qw, kN}).slice(1, s, len), dr.tensor({heads * rel, kN}).slice(1, s, len),
+                                                  ds.tensor({heads, kN}).slice(1, s, len), nullptr, nullptr, dt.tensor({rel, extent}), tk, tv,
+                                                  device_start ? 0 : s, off, nullptr, to, nullptr, &tws, ctr);
+                check(cudaDeviceSynchronize() == cudaSuccess, "threshold attention launch");
+            };
+            call(kStart, kCols, wide);
+            for (int i = 0; i < kCols; ++i) { call(kStart + i, 1, single); }
+            const std::string label = std::string(kind == 0 ? "FP16 global" : kind == 1 ? "FP16 window 1024" : "lowbit k8v8 global") +
+                                      (device_start ? ", device start" : "");
+            check(same_bits(wide.get(static_cast<std::size_t>(qw * kCols)), single.get(static_cast<std::size_t>(qw * kCols))),
+                  "attention over the split threshold (" + label + "): a column's bits differ from its one-column call");
+        }
+        std::vector<std::int32_t> left(std::size_t(ops::kSplitMaxColumns) * heads);
+        counters.copy_to_host(left.data(), left.size() * 4);
+        check(std::all_of(left.begin(), left.end(), [](std::int32_t c) { return c == 0; }), "threshold attention: the split counters are not left zero");
+    }
+    std::printf("attention over the split threshold (positions 506..513): each column the bits of its one-column call\n");
+}
+
 // Opt-in low-bit global rings (ops::kLowbitKeys4 ...; kb, vb the key and value bits): head_norms_fp32 appends the clipped
 // keys and unit-rms values coded into U8 rings and rotates the queries; the host decodes the rings (FP64 Hadamard),
 // checks the codes against an FP64 encoder and the round-trip error, then relative_bias_sink_attention over the rings
@@ -1432,6 +1504,38 @@ void test_experts(bool nvfp4, int h, int inter, int experts, const std::string& 
         std::vector<float> tc_scaled(tc_got.size());
         for (std::size_t i = 0; i < tc_got.size(); ++i) { tc_scaled[i] = static_cast<float>(tc_got[i] / scale); }
         compare(label + " (tensor cores)", tc_scaled, scaled, 3e-3);
+        if (nvfp4) {
+            // Every expert on cuBLAS (blas_min_entries 1): the same FP16 operands, only the FP32 sums' order differs.
+            ninfer::DeviceArena blas_arena(ninfer::ops::moe_situ_experts_tc_workspace_bytes(bank, entries, 0, true, 1) + 4096);
+            ninfer::ops::moe_situ_experts_tc(bank, dz.tensor({h, cols}), Tensor(did.p, DType::I32, {k, cols}), &tw, 4.0F, 25.0F, blas_arena, ttc,
+                                             nullptr, 1);
+            const std::vector<float> blas_got = tc_out.get(h * cols);
+            std::vector<float> blas_scaled(blas_got.size());
+            Vec tc_ref(tc_scaled.begin(), tc_scaled.end());
+            for (std::size_t i = 0; i < blas_got.size(); ++i) { blas_scaled[i] = static_cast<float>(blas_got[i] / scale); }
+            compare(label + " (cuBLAS experts)", blas_scaled, scaled, 3e-3);
+            compare(label + " (cuBLAS experts against the kernels)", blas_scaled, tc_ref, 2e-4);
+        } else if (h % 128 == 0 && inter % 64 == 0) {
+            // The BF16 banks' kernels (row exponents set, blas_min_entries past every expert's count), and the split with
+            // the cuBLAS route (blas_min_entries 2: the experts with two or more entries on cuBLAS). The same FP16 rows as
+            // the cuBLAS route; the activation under one power of two instead of one per entry.
+            ninfer::DeviceBuffer exps(static_cast<std::size_t>(ninfer::ops::situ_bank_row_exponent_count(bank)) * 2);
+            ninfer::ops::situ_bank_row_exponents(bank, static_cast<std::int16_t*>(exps.p), nullptr);
+            auto kb = bank;
+            kb.row_exponents = static_cast<const std::int16_t*>(exps.p);
+            Vec blas_ref(tc_scaled.begin(), tc_scaled.end());
+            for (const int split : {1 << 20, 2}) {
+                ninfer::DeviceArena k_arena(ninfer::ops::moe_situ_experts_tc_workspace_bytes(kb, entries, 0, true, split) + 4096);
+                ninfer::ops::moe_situ_experts_tc(kb, dz.tensor({h, cols}), Tensor(did.p, DType::I32, {k, cols}), &tw, 4.0F, 25.0F, k_arena, ttc,
+                                                 nullptr, split);
+                const std::vector<float> k_got = tc_out.get(h * cols);
+                std::vector<float> k_scaled(k_got.size());
+                for (std::size_t i = 0; i < k_got.size(); ++i) { k_scaled[i] = static_cast<float>(k_got[i] / scale); }
+                const std::string what = split == 2 ? " (kernels and cuBLAS split at 2)" : " (BF16 kernels)";
+                compare(label + what, k_scaled, scaled, 3e-3);
+                compare(label + what + " against cuBLAS", k_scaled, blas_ref, 1e-3);
+            }
+        }
     }
     if (cols > 2) {
         bool same = true;
@@ -1571,6 +1675,10 @@ void test_tiled_experts(int h, int inter, const char* label) {
             if (cols > 1) {
                 ninfer::ops::moe_situ_experts_tc(b, z.tensor({h, cols}), tid, &tw, 4.0F, 25.0F, arena, tout, nullptr);
                 outs.push_back(out.get(static_cast<std::size_t>(h) * cols));
+                // The cuBLAS route decodes the records through the tiling too.
+                ninfer::DeviceArena blas_arena(ninfer::ops::moe_situ_experts_tc_workspace_bytes(b, std::int64_t(k) * cols, 0, true, 1) + 4096);
+                ninfer::ops::moe_situ_experts_tc(b, z.tensor({h, cols}), tid, &tw, 4.0F, 25.0F, blas_arena, tout, nullptr, 1);
+                outs.push_back(out.get(static_cast<std::size_t>(h) * cols));
             }
         }
         return outs;
@@ -1594,7 +1702,7 @@ void test_tiled_experts(int h, int inter, const char* label) {
     std::vector<std::uint8_t> tiled(host.size());
     check(cudaMemcpy(tiled.data(), records.p, tiled.size(), cudaMemcpyDeviceToHost) == cudaSuccess && tiled != host,
           std::string(label) + ": the records were not repacked");
-    std::printf("%-44s tiled == untiled (T 1, T 32 expert-major, T 32 tensor cores; %llu FP16-inexact values either way)\n", label,
+    std::printf("%-44s tiled == untiled (T 1, T 32 expert-major, T 32 tensor cores and cuBLAS; %llu FP16-inexact values either way)\n", label,
                 static_cast<unsigned long long>(inexact_before));
 }
 
@@ -1691,6 +1799,21 @@ void test_mxfp8_experts(int h, int inter, int experts, const char* label) {
                 ninfer::ops::moe_situ_experts_tc(b, z.tensor({h, cols}), tid, &tw, 4.0F, 25.0F, arena, tout, nullptr);
                 outs.push_back(out.get(static_cast<std::size_t>(h) * cols));
             }
+            if (cols > 1 && h % 128 == 0 && inter % 64 == 0) { // the kernels over the rows, and split with cuBLAS at 9 entries
+                ninfer::DeviceBuffer exps(static_cast<std::size_t>(ninfer::ops::situ_bank_row_exponent_count(b)) * 2);
+                ninfer::ops::situ_bank_row_exponents(b, static_cast<std::int16_t*>(exps.p), nullptr);
+                std::vector<std::int16_t> host_exps(static_cast<std::size_t>(ninfer::ops::situ_bank_row_exponent_count(b)));
+                check(cudaMemcpy(host_exps.data(), exps.p, host_exps.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess, "exponents");
+                std::vector<float> as_float(host_exps.begin(), host_exps.end());
+                outs.push_back(as_float);
+                auto kb = b;
+                kb.row_exponents = static_cast<const std::int16_t*>(exps.p);
+                for (const int split : {1 << 20, 9}) {
+                    ninfer::DeviceArena k_arena(ninfer::ops::moe_situ_experts_tc_workspace_bytes(kb, std::int64_t(k) * cols, 0, true, split) + 4096);
+                    ninfer::ops::moe_situ_experts_tc(kb, z.tensor({h, cols}), tid, &tw, 4.0F, 25.0F, k_arena, tout, nullptr, split);
+                    outs.push_back(out.get(static_cast<std::size_t>(h) * cols));
+                }
+            }
         }
         check(cudaDeviceSynchronize() == cudaSuccess, std::string(label) + ": experts");
         return outs;
@@ -1703,7 +1826,7 @@ void test_mxfp8_experts(int h, int inter, int experts, const char* label) {
         if (!same) { first_diff = i; }
     }
     check(same, std::string(label) + ": MXFP8 differs from BF16 (result " + std::to_string(first_diff) + ")");
-    std::printf("%-44s MXFP8 == BF16 bit for bit (T 1, 2, 9, 32; per entry, expert-major, tensor cores)\n", label);
+    std::printf("%-44s MXFP8 == BF16 bit for bit (T 1, 2, 9, 32; per entry, expert-major, tensor cores, row exponents, row kernels)\n", label);
 }
 
 // NINFER_INKLING2_OP_BENCH=1: decode-shaped timing (T = 1, top 8 of 32 resident experts at the model's shape, each
@@ -2008,6 +2131,84 @@ void test_workspace_queries() {
     std::printf("workspace queries refuse outside the domain\n");
 }
 
+// The prefill's cuBLAS forms (EngineOptions::prefill_cublas): loop_controller_blas against the FP64 oracle over 1030
+// columns (two tiles of the gain and forget products, the second partial), job 1 writing over its c; and
+// moe_route_sigmoid_topk_blas with its input norm: the normalized z the bits of rmsnorm_fp32, the experts the oracle's
+// and the weights within its bound, at a width that is not a multiple of cuBLAS's tiles.
+void test_blas_routes() {
+    const int h = 2304, rank = 64, cols = 1030;
+    std::vector<std::vector<float>> c(2), m(2), down(2), gain(2), forget(2);
+    std::vector<Buf> dc, dm, dout;
+    std::vector<ninfer::DeviceBuffer> wd, wg, wf;
+    dc.reserve(2), dm.reserve(2), dout.reserve(2);
+    for (int j = 0; j < 2; ++j) {
+        c[j] = randoms(h * cols, -1.0F - j, 1.0F + j), m[j] = randoms(h * cols);
+        down[j] = randoms(rank * 2 * h, -0.02F, 0.02F), gain[j] = randoms(h * rank, -0.1F, 0.1F), forget[j] = randoms(h * rank, -0.1F, 0.1F);
+        t::round_to_bf16(down[j]), t::round_to_bf16(gain[j]), t::round_to_bf16(forget[j]);
+        dc.emplace_back(c[j]), dm.emplace_back(m[j]), dout.emplace_back(static_cast<std::size_t>(h) * cols);
+        wd.push_back(t::to_device_bf16(down[j])), wg.push_back(t::to_device_bf16(gain[j])), wf.push_back(t::to_device_bf16(forget[j]));
+    }
+    std::vector<Tensor> tc, tm, tout, tdown, tgain, tforget;
+    for (int j = 0; j < 2; ++j) {
+        tc.push_back(dc[j].tensor({h, cols})), tm.push_back(dm[j].tensor({h, cols})), tout.push_back(dout[j].tensor({h, cols}));
+        tdown.emplace_back(wd[j].p, DType::BF16, std::initializer_list<std::int32_t>{2 * h, rank});
+        tgain.emplace_back(wg[j].p, DType::BF16, std::initializer_list<std::int32_t>{rank, h});
+        tforget.emplace_back(wf[j].p, DType::BF16, std::initializer_list<std::int32_t>{rank, h});
+    }
+    ninfer::ops::LoopControllerJob jobs[2];
+    for (int j = 0; j < 2; ++j) { jobs[j] = {&tc[j], &tm[j], &tdown[j], &tgain[j], &tforget[j], j == 1 ? &tc[j] : &tout[j]}; }
+    ninfer::DeviceArena control_arena(ninfer::ops::loop_controller_blas_workspace_bytes(h, rank, cols));
+    ninfer::ops::loop_controller_blas(jobs, 1e-6F, control_arena, nullptr);
+    for (int j = 0; j < 2; ++j) {
+        Vec want;
+        for (int col = 0; col < cols; ++col) {
+            const Vec vc(c[j].begin() + col * h, c[j].begin() + (col + 1) * h), vm(m[j].begin() + col * h, m[j].begin() + (col + 1) * h);
+            const Vec y = ref::control(vc, vm, widen(down[j]), widen(gain[j]), widen(forget[j]));
+            want.insert(want.end(), y.begin(), y.end());
+        }
+        compare("loop_controller_blas job " + std::to_string(j) + (j == 1 ? " (out = c), T 1030" : ", T 1030"), (j == 1 ? dc[j] : dout[j]).get(h * cols),
+                want, 2e-6);
+    }
+    {
+        // A column stride past cuBLAS's int leading dimension throws before any work (the layout itself is valid).
+        Tensor wide = tc[0];
+        wide.nb[1] = (static_cast<std::int64_t>(INT32_MAX) + 1) * 4;
+        ninfer::ops::LoopControllerJob job = jobs[0];
+        job.c = &wide;
+        bool threw = false;
+        try {
+            ninfer::ops::loop_controller_blas(std::span<const ninfer::ops::LoopControllerJob>(&job, 1), 1e-6F, control_arena, nullptr);
+        } catch (const std::invalid_argument&) { threw = true; }
+        if (!threw) { throw std::runtime_error("loop_controller_blas accepted a column stride past INT32_MAX"); }
+        std::printf("loop_controller_blas                         column stride past INT32_MAX rejected\n");
+    }
+
+    const int rows = 2304, experts = 128, k = 8, rcols = 333;
+    auto x = randoms(rows * rcols, -2, 2), g = randoms(rows, 0.5F, 1.5F), rt = randoms(experts * rows, -0.05F, 0.05F), bs = randoms(experts, -0.01F, 0.01F);
+    Buf dx(x), dg(g), drt(rt), dbs(bs), zn(static_cast<std::size_t>(rows) * rcols), zr(static_cast<std::size_t>(rows) * rcols),
+        ids(static_cast<std::size_t>(k * rcols)), w(static_cast<std::size_t>(k * rcols));
+    Tensor tzn = zn.tensor({rows, rcols}), tzr = zr.tensor({rows, rcols}), tg = dg.tensor({rows});
+    Tensor tid = ids.tensor({k, rcols}, DType::I32), tw = w.tensor({k, rcols});
+    ninfer::DeviceArena arena(ninfer::ops::moe_route_sigmoid_topk_blas_workspace_bytes(experts, rcols) + 4096);
+    const ninfer::ops::RouteInputNorm norm{&tg, 1e-6F, &tzn};
+    ninfer::ops::moe_route_sigmoid_topk_blas(dx.tensor({rows, rcols}), &norm, drt.tensor({rows, experts}), dbs.tensor({experts}), k, 8.0F, arena, tid, tw,
+                                             nullptr);
+    ninfer::ops::rmsnorm_fp32(dx.tensor({rows, rcols}), &tg, 1e-6F, tzr, nullptr);
+    const auto a = zn.get(rows * rcols), b = zr.get(rows * rcols);
+    check(std::memcmp(a.data(), b.data(), a.size() * 4) == 0, "moe_route_sigmoid_topk_blas: the normalized z is not rmsnorm_fp32's bits");
+    const auto got_ids = t::from_device<std::int32_t>(ids.b, k * rcols);
+    Vec want_w;
+    int differ = 0;
+    for (int col = 0; col < rcols; ++col) {
+        const auto route = ref::route(Vec(b.begin() + col * rows, b.begin() + (col + 1) * rows), widen(rt), widen(bs), k, 8.0);
+        for (int i = 0; i < k; ++i) { differ += route.ids[i] != got_ids[col * k + i] ? 1 : 0; }
+        want_w.insert(want_w.end(), route.weights.begin(), route.weights.end());
+    }
+    check(differ == 0, "moe_route_sigmoid_topk_blas: selected experts differ from the oracle (random scores have no tie within 1e-6)");
+    std::printf("%-44s experts %s (T %d)\n", "moe_route_sigmoid_topk_blas", differ == 0 ? "equal" : "DIFFER", rcols);
+    compare("moe_route_sigmoid_topk_blas weights", w.get(k * rcols), want_w, 2e-6);
+}
+
 int main() {
     if (t::cuda_unavailable()) {
         std::printf("SKIP: no usable CUDA device\n");
@@ -2052,6 +2253,7 @@ int main() {
             test_lowbit_rings(1100, 100, "lowbit rings" + form + ": tensor cores (last 40)", false, false, true, 1060, 4e-3, kb, vb);
         }
         test_kv_fp16();
+        test_split_threshold_columns();
         test_column_sequences();
         test_projection_inputs();
         test_route();
@@ -2081,6 +2283,8 @@ int main() {
         if (const char* sweep = std::getenv("NINFER_INKLING2_OP_SWEEP"); sweep != nullptr && *sweep == '1') {
             for (const bool nvfp4 : {true, false}) { bench_experts(nvfp4, 1, {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 24, 32}); }
         }
+        // Last: it draws from the shared random sequence, which the tests above must see unchanged.
+        test_blas_routes();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;

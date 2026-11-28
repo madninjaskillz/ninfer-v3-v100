@@ -28,12 +28,38 @@ struct CausalSmallTInvocation {
     std::int32_t column_begin   = 0;
     std::int32_t width          = 0;
     std::int32_t batch_size     = 1;
+    // The executing device's SM count: the multi-row INT8-family split policy sizes its grid to
+    // the device's waves (causal_attention_split_capacity).
+    std::int32_t multiprocessor_count = 0;
 };
 
 std::int32_t causal_attention_split_capacity(std::int32_t q_heads, std::int32_t tokens,
                                              KvCacheStorage cache_storage,
                                              CausalAttentionExecutionEnvelope envelope,
-                                             std::int32_t batch_size = 1);
+                                             std::int32_t batch_size           = 1,
+                                             std::int32_t multiprocessor_count = 0);
+
+// sm_70 small-T attention on the FP16 tensor cores (small_t_i8_hmma.cuh): a 27B-geometry (24
+// query heads) call of 1..8 columns over the INT8 G64 cache runs as one launch of that kernel
+// instead of the CUDA-core path (two-token chunks past two columns). The kernel has a higher fixed
+// cost per CTA, so the narrow widths take it only from the key counts where it measured faster
+// on a V100 (op bench, cold L2, 2026-11-24, tensor cores vs CUDA cores in us): T=1 from 20,480
+// keys (16K: 142 vs 141; 24K: 216 vs 251; 64K: 486 vs 782; 160K: 1,146 vs 1,909; the CUDA-core
+// kernel's split tiers happen to fit 40,960 keys, 325 vs 313 there), T=2 from 6,144 (4K: 80 vs
+// 77; 6K: 89 vs 92; 160K: 1,146 vs 2,720), and T=3..4 (two CUDA-core chunks) from 1,024. In the
+// served model a T=4 call at a few hundred keys took 74 us against the two chunks' 60 (nsys,
+// 300-token code reply; the op bench has them within 3 us there), and at 1K the op bench has 53
+// vs 69. T=5..8 (three or four chunks) take it at every key count (256 keys, T=8: 55 vs 102). On
+// by default in sm_70 builds; NINFER_SM70_VERIFY_ATTN_HMMA=0 restores the previous routes (read
+// once). Always false in other builds. `keys` is the envelope's maximum visible keys.
+inline constexpr std::int32_t kVoltaVerifyHmmaOneTokenKeys = 20480;
+inline constexpr std::int32_t kVoltaVerifyHmmaTwoTokenKeys = 6144;
+inline constexpr std::int32_t kVoltaVerifyHmmaTwoChunkKeys = 1024;
+// Its split capacity per KV head: one wave of one CTA per SM on an 80-SM V100 (4 KV heads).
+inline constexpr std::int32_t kVoltaVerifyHmmaSplits = 20;
+bool causal_sm70_verify_hmma_enabled() noexcept;
+bool causal_sm70_verify_hmma(std::int32_t q_heads, std::int32_t width, KvCacheStorage storage,
+                             std::uint32_t keys) noexcept;
 
 CausalAttentionRoute causal_attention_resolve_route(std::int32_t q_heads, std::int32_t width,
                                                     std::int32_t batch_size, KvCacheStorage storage,
@@ -45,7 +71,8 @@ void causal_attention_small_t_launch(
     const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& positions,
     const Tensor& valid_columns, const Tensor& table_rows, float scale, PagedKVBatchLayerView cache,
     CausalAttentionExecutionEnvelope envelope, std::int32_t column_begin, std::int32_t width,
-    Tensor& partial_acc, Tensor& partial_m, Tensor& partial_l, Tensor& out, cudaStream_t stream);
+    std::int32_t multiprocessor_count, Tensor& partial_acc, Tensor& partial_m, Tensor& partial_l,
+    Tensor& out, cudaStream_t stream);
 
 void causal_attention_cached_small_t_launch(const Tensor& q, const Tensor& positions, float scale,
                                             const PagedKVLayerView& cache,
@@ -53,11 +80,16 @@ void causal_attention_cached_small_t_launch(const Tensor& q, const Tensor& posit
                                             Tensor& partial_acc, Tensor& partial_m,
                                             Tensor& partial_l, Tensor& out, cudaStream_t stream);
 
+// Resident CTAs per SM of the multi-row 27B fp8 small-T partial kernel for `tokens` columns,
+// queried once per device: the multi-row split policy fills whole waves of them.
+std::int32_t causal_attention_small_t_fp8_ctas_per_sm(std::int32_t tokens);
+
 void causal_attention_small_t_fp8_launch(
     const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& positions,
     const Tensor& valid_columns, const Tensor& table_rows, float scale, PagedKVBatchLayerView cache,
     CausalAttentionExecutionEnvelope envelope, std::int32_t column_begin, std::int32_t width,
-    Tensor& partial_acc, Tensor& partial_m, Tensor& partial_l, Tensor& out, cudaStream_t stream);
+    std::int32_t multiprocessor_count, Tensor& partial_acc, Tensor& partial_m, Tensor& partial_l,
+    Tensor& out, cudaStream_t stream);
 
 void causal_attention_cached_small_t_fp8_launch(const Tensor& q, const Tensor& positions,
                                                 float scale, const PagedKVLayerView& cache,
@@ -66,11 +98,16 @@ void causal_attention_cached_small_t_fp8_launch(const Tensor& q, const Tensor& p
                                                 Tensor& partial_l, Tensor& out,
                                                 cudaStream_t stream);
 
+// Resident CTAs per SM of the multi-row 27B nvfp4 small-T partial kernel for `tokens` columns,
+// queried once per device: the multi-row split policy fills whole waves of them.
+std::int32_t causal_attention_small_t_nvfp4_ctas_per_sm(std::int32_t tokens);
+
 void causal_attention_small_t_nvfp4_launch(
     const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& positions,
     const Tensor& valid_columns, const Tensor& table_rows, float scale, PagedKVBatchLayerView cache,
     CausalAttentionExecutionEnvelope envelope, std::int32_t column_begin, std::int32_t width,
-    Tensor& partial_acc, Tensor& partial_m, Tensor& partial_l, Tensor& out, cudaStream_t stream);
+    std::int32_t multiprocessor_count, Tensor& partial_acc, Tensor& partial_m, Tensor& partial_l,
+    Tensor& out, cudaStream_t stream);
 
 void causal_attention_cached_small_t_nvfp4_launch(const Tensor& q, const Tensor& positions,
                                                   float scale, const PagedKVLayerView& cache,
@@ -79,11 +116,16 @@ void causal_attention_cached_small_t_nvfp4_launch(const Tensor& q, const Tensor&
                                                   Tensor& partial_l, Tensor& out,
                                                   cudaStream_t stream);
 
+// Resident CTAs per SM of the multi-row 27B k8v4 small-T partial kernel for `tokens` columns,
+// queried once per device: the multi-row split policy fills whole waves of them.
+std::int32_t causal_attention_small_t_k8v4_ctas_per_sm(std::int32_t tokens);
+
 void causal_attention_small_t_k8v4_launch(
     const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& positions,
     const Tensor& valid_columns, const Tensor& table_rows, float scale, PagedKVBatchLayerView cache,
     CausalAttentionExecutionEnvelope envelope, std::int32_t column_begin, std::int32_t width,
-    Tensor& partial_acc, Tensor& partial_m, Tensor& partial_l, Tensor& out, cudaStream_t stream);
+    std::int32_t multiprocessor_count, Tensor& partial_acc, Tensor& partial_m, Tensor& partial_l,
+    Tensor& out, cudaStream_t stream);
 
 void causal_attention_cached_small_t_k8v4_launch(const Tensor& q, const Tensor& positions,
                                                  float scale, const PagedKVLayerView& cache,
@@ -110,16 +152,17 @@ void causal_attention_prompt_attention_launch(const Tensor& q, const Tensor& pos
                                               std::int32_t multiprocessor_count, Tensor& out,
                                               cudaStream_t stream);
 
-void causal_attention_prompt_i8_fa2_attention_launch(
-    const Tensor& q, const Tensor& positions, float scale, const PagedKVLayerView& cache,
-    CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,
-    std::int32_t multiprocessor_count, Tensor& out, cudaStream_t stream);
+void causal_attention_prompt_i8_fa2_attention_launch(const Tensor& q, const Tensor& positions,
+                                                     float scale, const PagedKVLayerView& cache,
+                                                     CausalAttentionExecutionEnvelope envelope,
+                                                     WorkspaceArena& workspace,
+                                                     std::int32_t multiprocessor_count, Tensor& out,
+                                                     cudaStream_t stream);
 
 void causal_attention_prompt_i8_fa2_batch_attention_launch(
     const Tensor& q, const Tensor& positions, const Tensor& valid_columns, const Tensor& table_rows,
     float scale, const PagedKVBatchLayerView& cache, CausalAttentionExecutionEnvelope envelope,
-    WorkspaceArena& workspace, std::int32_t multiprocessor_count, Tensor& out,
-    cudaStream_t stream);
+    WorkspaceArena& workspace, std::int32_t multiprocessor_count, Tensor& out, cudaStream_t stream);
 
 void causal_attention_prompt_fp8_launch(const Tensor& q, const Tensor& k, const Tensor& v,
                                         const Tensor& positions, const Tensor& valid_columns,

@@ -186,12 +186,41 @@ different from the Qwen3.5 models:
 - **Across restarts** (`--context-store DIR`): conversations are written to the context store when
   idle and at shutdown and restored at startup (or when a request for them arrives), exactly as for
   the other models; it needs the host tier or the disk tier. Images are tied to the model file, the
-  MTP setting and `--vision`; a session written under another configuration is not restored.
+  MTP setting and `--vision`; a session written under another configuration is not restored. The
+  RAM ledger settles this before any weight is read, using the same checkpoint layout the cache
+  opens its tiers with (a tier must hold two checkpoints), and it creates the disk tier's file there
+  and then. With no cache configured at all (`--host-context-mib 0` and no `--context-nvme-mib`) a
+  store is refused at once. When a cache was asked for but cannot be had this time, the model still
+  starts, with the store off for this run, and one warning names the cause and its remedy:
+
+  | Cause | Remedy the warning gives |
+  |---|---|
+  | the RAM ledger cannot spare the Host tier's 512 MiB minimum beside the experts | free RAM, a lower `--ram-headroom-mib`, or a disk tier (`--context-nvme-mib`) |
+  | `--host-context-mib` is set under the 512 MiB minimum, or the tier it gives cannot hold two checkpoints | raise `--host-context-mib` |
+  | the memory-lock limit (`RLIMIT_MEMLOCK`) cannot pin the minimum though RAM could | raise the lock limit (`ulimit -l`), or a disk tier |
+  | only a disk tier is configured and it cannot be used: its drive's free space cannot be read, it is under the tier minimum once capped at half the free space, it cannot hold two checkpoints, or its file cannot be created | fix the disk tier (`--context-nvme-mib`, `--context-nvme-dir`), or a Host budget |
+  | a disk tier beside a Host cause cannot be used either | its reason is added to that cause's line |
+
+  A disk tier that cannot be used is dropped before the ledger, so it never charges the RAM ledger
+  for its bounce buffer. A tier that still fails to open after the ledger (pinning it fails, say) is
+  handled the same way rather than failing the start. The saved sessions stay on disk for the next
+  start, output is unchanged (each prompt is prefilled in full), and the startup line repeats the
+  cause in a few words (here a RAM shortfall; a lock-limit one says "the memory-lock limit cannot
+  pin the context cache", and so on):
+
+  ```text
+  WARN  context store: off for this run: it restores sessions into the context cache, and the RAM ledger could spare only 300 MiB for that cache beside the experts, 212 MiB short of its 512 MiB minimum. ...
+  INFO  context store | /home/me/.cache/ninfer/context-store/router/... | off for this run: no RAM for the context cache it restores into (see the warning above); saved sessions stay on disk
+  ```
 - **Host RAM.** All 33 GiB of routed experts are pinned in host RAM at startup (with `--vision` also
   the 0.84 GiB tower, and the ledger counts up to 1.4 GiB of decoded media: about 2.2 GiB more in
   all). Before anything is pinned, a RAM ledger checks that the experts, every other planned allocation and a reserve for
-  Windows (`--ram-headroom-mib`, default 2048) fit in the memory available now; if not, startup
-  refuses with the shortfall ("... 2.9 GiB short. Close other programs ..."). Loading takes about
+  the system (`--ram-headroom-mib`, default 2048: the OS and other programs) fit in the memory
+  available now; if not, startup refuses with the shortfall ("... keeps 2.0 GiB free for the
+  system: 2.9 GiB short. Close other programs ..."). The programs it names fit the OS: WSL, Docker
+  and browsers on Windows; other model servers, Docker containers and browsers on Linux. In a
+  router, the RAM a model that unloaded freed is given back first (see [Several models
+  (router)](#several-models-router)). Loading takes about
   two minutes from a SATA SSD, less when the files are in the page cache. With
   `--partial-ram-residency` RAM holds only the experts the VRAM cache does not (see the table
   below), so a pack whose experts exceed RAM can still load.
@@ -253,16 +282,17 @@ These options belong to Flash-Next. A Qwen3.5, 3.6 or 3.8 dense model refuses an
 | `--no-expert-state` | start the expert cache empty and save nothing | off |
 | `--default-expert-state FILE` | a default expert state for a fresh install, read only when the saved state does not load (missing, from another copy of the model, damaged, or of another expert count) and never written; it is matched by artifact id, so it fits every copy of the model; absent file: nothing changes; `--no-expert-state` does not read it either | `<model>.expert-state.default` |
 | `--vram-headroom-mib N` | VRAM left free for the desktop and other programs: what the Flash-Next expert cache leaves, or on Qwen3.8 dense models (with `--fit-context`) what the fitted context leaves | Flash-Next: 512 with a display, 256 without; `--fit-context`: 256 |
-| `--ram-headroom-mib N` | host RAM left free for Windows once every expert is pinned; startup refuses when it cannot be kept | `2048` |
+| `--ram-headroom-mib N` | host RAM left free for the system (the OS, other programs) once every expert is pinned; startup refuses when it cannot be kept | `2048` |
 | `--allow-unlocked-host-memory` | Linux only. Every expert is pinned with `cudaHostAlloc`, and startup normally refuses up front when the process's `RLIMIT_MEMLOCK` is below the pinned total, rather than hitting a raw allocator failure part-way through loading. Some containers (confirmed on a Vast.ai rental) cap it far below what any load needs and give no way to raise it, even as root. This flag skips that refusal and lets the real `cudaHostAlloc` calls decide, the same way the Windows WDDM page-lock cap above is already only a warning: a pin that genuinely cannot be made still fails loudly where it is made, never silently on unlocked memory, since `cudaHostAlloc` has no partial-success return | off (refuses) |
 | `--partial-ram-residency` | keep in host RAM only the routed experts the VRAM expert cache does not hold, plus 16 spare slots per layer, instead of pinning all 24,576: at startup the hottest experts (by the saved expert state, else an equal share of every layer) are read from the model file straight into VRAM and live only there, and every other expert gets a pinned RAM slot. A promoted expert keeps its RAM copy; an expert that lives only in VRAM is copied back into a RAM slot before its VRAM frame is reused. The output is designed to stay bit for bit unchanged. The cost: the expert cache keeps its startup size (it no longer shrinks when the desktop needs VRAM, so the default `--vram-headroom-mib` with a display is 1 GiB instead of 512 MiB), the whole KV of `--max-context` is mapped at startup (fewer frames for short prompts), prompts prefill through static calls without the expert stream (long prompts are slower), and the cache admits experts one victim at a time even when a round could admit every miss (an expert held only in VRAM leaves only when its layer has a RAM slot for it). Designed to work with two lanes, MTP, `--hot-embedding-rows`, `--cpu-verify-misses` and `--prefill-cpu-share` (the CPU computes only experts that are not in VRAM, and each of those has a RAM copy). Refused with `--vision`. RAM needed for the experts, estimated from the packs' expert sizes with about 15 GiB of VRAM frames (not measured): the IQ2_XS pack about 20 GiB (33 GiB whole), the IQ3_XXS pack about 30 GiB (40 GiB), the IQ3_S pack about 37 GiB (46.8 GiB); the context cache, the n-gram row cache and `--ram-headroom-mib` come on top. So the IQ3_XXS pack and probably the IQ3_S pack fit a 64 GB Linux machine, and the IQ2_XS pack a 32 GB one with the context cache shrunk. On Windows, when everything pinned exceeds half the RAM less 8 GiB (24 GiB on 64 GB, 8 GiB on 32 GB), startup prints a warning naming the `--vram-headroom-mib` or `--expert-cache-mib` that would stay under it: Basalt reports WDDM capping page-lock registration (`cudaHostRegister`) there, but NInfer pins with `cudaHostAlloc`, which may still succeed (full mode pins about 35 GiB on a 64 GB Windows machine). If the pin fails, startup stops with an error naming `--vram-headroom-mib` and `--partial-ram-residency`. Startup also refuses when the expert cache comes out smaller than planned. Measured on an RTX 3090 (2026-11-11), `fn-decode-mtp`: bit for bit unchanged, B/A median +1.44%, 6 of 12 positive, range -3.77%..+35.86% -- a wash, with one outlier rep pulling the top of the range; its actual value on this card is sizing headroom for a 64 GB-plus pack, not a decode speedup | off (every expert pinned) |
 | `--expert-cache-mib N` | cap the expert cache (measurement) | what fits |
 | `--shared-expert-stream` | run each MoE block's shared expert on a second CUDA stream beside the routed experts (high priority in eager calls only; CUDA graph replays ignore stream priority). Designed to leave the output bit for bit unchanged and to work with two lanes, MTP and vision; confirmed bit for bit unchanged on an RTX 3090 (2026-11-10). Decode speed on a two-job sweep was a wash: median +0.37%, 7 of 12 repetitions faster (range -6.46%..+7.68%) | off |
-| `--mtp-constrained` | keep MTP speculation on for constrained requests (JSON schema, grammar, tool calls): the verification accepts each draft under the grammar mask of its own position, as the Qwen3.5 models do, so greedy requests are designed to get the ids plain constrained decoding gives and sampled ones the same masked distribution. That holds for requests that finish: when the grammar reaches a dead end, the request fails with `constraint_failed` as without the flag, but the round that finds it commits none of its tokens, so the output streamed before the error can be shorter. Needs `--spec mtp` (refused otherwise). Works with two lanes (a constrained request speculates while it decodes alone, like any request) and with vision. Not yet checked or measured on a GPU | off (constrained requests decode without MTP) |
+| `--mtp-constrained`, `--no-mtp-constrained` | constrained requests (JSON schema, grammar, and every request that offers tools, whose whole output follows the tool-call grammar) speculate under `--spec mtp` like any other: the verification accepts each draft under the grammar mask of its own position, as the Qwen3.5 models do, so greedy requests get the ids plain constrained decoding gives and sampled ones the same masked distribution. That holds for requests that finish: when the grammar reaches a dead end, the request fails with `constraint_failed` as before, but the round that finds it commits none of its tokens, so the output streamed before the error can be shorter. `--no-mtp-constrained` decodes constrained requests without MTP; `--mtp-constrained` is the default and needs `--spec mtp` (refused otherwise). Works with two lanes (a constrained request speculates while it decodes alone, like any request) and with vision. Measured on a Tesla V100 (2026-11-27, router flags, 7 drafts, 200 W, greedy, ABBA): with tools offered, an explanation 43.0-44.7 -> 70.3-70.6 tok/s, code 45.4-46.8 -> 114.3-115.5, a story 45.5-46.0 -> 72.2-72.4; a JSON-schema list 21.4-21.8 -> 112.8-114.3; every output and tool call byte-identical. Before 2026-11-27 it was off by default, so any request with tools decoded without MTP (#501). RTX 3090 NOT RUN | on with `--spec mtp` |
 | `--mtp-joint-acceptance` | choose how many MTP drafts a round verifies by Basalt's joint-acceptance rule instead of the acceptance estimate: each round drafts `--draft-tokens` (fewer near the request's end) and the drafter also returns each draft's probability; the round verifies the longest prefix whose estimated chance of being accepted whole stays above a threshold that adapts per request, and always at least the first draft. Only what is proposed changes, so the output is designed to stay what MTP gives without it. Needs `--spec mtp` (refused otherwise). Works with two lanes (while a request decodes alone, like any MTP round), vision and `--mtp-constrained` (the grammar masks cover the verified drafts). Every round pays for the full draft chain. Confirmed bit for bit unchanged on an RTX 3090 (2026-11-10); decode speed was a wash (median +0.31%, range -8.39%..+9.65%). The broader speed sweep's per-round MTP statistics (draft/round/acceptance counts) varied between repetitions, but the dedicated on/off identity check and every repetition's greedy ids matched, so that variation reads as ordinary run-to-run noise rather than a correctness issue | off (the acceptance estimate picks the draft count before drafting) |
 | `--mtp-rows-verify` | batch a genuine draft-and-verify across every eligible row when two or more lanes decode together (one combined forward call over both rows' drafted columns), instead of always falling back to a plain round the moment a second request joins. Needs `--mtp-joint-acceptance` (refused otherwise). Confirmed bit for bit unchanged on an RTX 3090 (2026-11-11, exactness test forced on): correctness holds regardless of acceptance, since every draft is independently verified against the real model. But a known, unresolved bug (`docs/maintainer/mtp-multi-row-lanes-design.md`) leaves one of the two rows' acceptance near zero every round once they genuinely speculate together, which made 2-lane decode on that measurement *slower* than the plain fallback (~61 tok/s aggregate against ~120 for the fallback) -- leave off until that is root-caused | off (a round with more than one active row always takes the plain, non-speculative path) |
+| `--mtp-draft-vocab PATH\|auto\|tokenizer\|off` | the token list the MTP drafter scores instead of the whole 248,077-row output head; drafts are still verified by the full model, so the output is unchanged and only speed moves. `tokenizer`: a list derived from the model's tokenizer (every id below 65,536, the ids below 120,000 whose bytes are CJK text, and the added tokens; 90,068 ids, 116 MiB of IQ4_XS head rows); `PATH`: a file of int32 ids, such as the Basalt list `scripts/download-model.sh` fetches with `NINFER_DRAFT_VOCAB=basalt` (`<model>.draft-vocab`; startup refuses a file that does not load); `off`: the full head. `tools/flash_next/draft_vocab.py` writes the tokenizer list as a file. Needs `--spec mtp` to matter | `auto`: `tokenizer` on a Tesla V100, `off` elsewhere (not measured on the RTX 3090) |
 | `--ngram-prefetch` | read the anchor column's n-gram rows into the volume's host cache while the MTP draft graph runs, so verification's row read finds them cached instead of waiting on the drive; the drafts' own rows are unknown until drafting ends and are read as before. Only when the host reads them moves, so the output is unchanged. The prefetch reads go through the volume's cache, so they count in its row and hit counters: with the option on, the volume's hit rate is inflated by the prefetch. Needs `--spec mtp` (refused otherwise); works with two lanes, vision, `--mtp-constrained` and `--mtp-joint-acceptance`. A round whose rows are already cached gains nothing. Measured on an RTX 3090 (2026-11-10): bit for bit unchanged, but consistently slower -- median -16.57%, every one of 12 repetitions slower (range -20.07%..-6.28%). Leave off | off (verification reads every row) |
-| `--hot-embedding-rows N` | keep only the token embedding's first N rows (the lowest ids, which the tokenizer gives the most frequent tokens) in VRAM, as Basalt does with 8192: the whole table (322 MiB) moves to pinned RAM, the GPU reads the other rows from it over PCIe, and the VRAM saved goes to the expert cache (at 8192, 311 MiB, about 220 more experts). Designed to give the same embedding values, bit for bit, and to work with two lanes, MTP (the drafter takes the same route) and vision. Startup refuses N above the vocabulary (248,320), and any N with a token embedding that is not IQ4_XS or Q6_K (the GSQ-RCO IQ3_XXS pack's is IQ3_S; Unsloth's UD-IQ3_XXS has a Q6_K one, whose whole table is 497 MiB, so N = 8192 keeps 16 MiB of it on the card and frees about 480 MiB for the expert cache; Q6_K support is checked bit for bit against the unsplit gather in `ninfer_embedding_test`, and not yet run through a server). Confirmed bit for bit unchanged on an RTX 3090 (2026-11-10, N=8192); decode speed on its own was a wash (median +0.46%, 7 of 12 repetitions faster, range -5.49%..+16.91%). Its real value is the VRAM it frees for the expert cache (about 311 MiB at N=8192, roughly 220 more cached experts), worth considering on a card as VRAM-constrained as a single 3090, where every MiB of expert cache helps decode hit rate more directly than this option's own speed delta does | `0` (the whole table in VRAM) |
+| `--hot-embedding-rows N` | keep only the token embedding's first N rows (the lowest ids, which the tokenizer gives the most frequent tokens) in VRAM, as Basalt does with 8192: the whole table (322 MiB) moves to pinned RAM, the GPU reads the other rows from it over PCIe, and the VRAM saved goes to the expert cache (at 8192, 311 MiB, about 220 more experts). Designed to give the same embedding values, bit for bit, and to work with two lanes, MTP (the drafter takes the same route) and vision. Startup refuses N above the vocabulary (248,320), and any N with a token embedding that is not IQ4_XS or Q6_K (the GSQ-RCO IQ3_XXS pack's is IQ3_S; Unsloth's UD-IQ3_XXS has a Q6_K one, whose whole table is 497 MiB, so N = 8192 keeps 16 MiB of it on the card and frees about 480 MiB for the expert cache; Q6_K support is checked bit for bit against the unsplit gather in `ninfer_embedding_test`, and not yet run through a server). Confirmed bit for bit unchanged on an RTX 3090 (2026-11-10, N=8192); decode speed on its own was a wash (median +0.46%, 7 of 12 repetitions faster, range -5.49%..+16.91%). Its real value is the VRAM it frees for the expert cache (about 311 MiB at N=8192, roughly 220 more cached experts), worth considering on a card as VRAM-constrained as a single 3090, where every MiB of expert cache helps decode hit rate more directly than this option's own speed delta does. **Qwen3.8-27B** (one GPU, a Q4_G64_FP16 token embedding as the published artifact stores it) takes it too: the whole table (644 MiB) moves to pinned RAM, N = 8192 keeps 21 MiB of it on the card, and the 622 MiB freed goes to the KV cache, which `--kv-capacity auto` and `--fit-context` size from the memory free after loading. Measured on an RTX 3090 (2026-11-26, `--kv-dtype rk4v4 --spec mtp --draft-tokens 3 --max-concurrency 4 --max-context 131072 --kv-capacity auto`): KV 277,760 tokens without it, 312,000 with N = 8192, and a greedy chat answer byte-identical between the two. The 27B launcher profiles pass N = 8192, all but `none`, whose overlay Vision window would not fit without the embedding (`NINFER_HOT_EMBEDDING_ROWS=0` turns it off). Startup refuses it for a 27B table in another format (a rotated T2 one included), with `--embedding-q4`/`--embedding-q6`, and with more than one device; with `--vision-residency overlay` the pinned table is left out of the weights an encode window borrows | `0` (the whole table in VRAM) |
 | `--gdn-head-map` | read each GatedDeltaNet layer's 16 key heads for its 48 value heads in place, through the GGUF's tiled head map (value head h reads key head h mod 16), instead of first copying them to one key head per value head (216 copy nodes a decode token); MTP's GDN replay records then hold 16 key heads instead of 48. The same values reach the same arithmetic, so the output is designed to stay bit for bit unchanged; works with two lanes, MTP and vision. Confirmed bit for bit unchanged on an RTX 3090 (2026-11-10); decode speed median +0.83% (9 of 12 repetitions faster, range -7.66%..+9.05%), a mild gain | off (the copies) |
 | `--moe-gate-up-registers` | compute the routed experts' gate/up rows in a grid that stays resident on the GPU, each warp loading one gate and one up row straight into registers instead of staging 16 rows per thread block in shared memory, with the last sub-blocks of the two rows split across the warp's halves (Basalt's gate/up kernel). The same arithmetic in the same order, so the output is designed to stay bit for bit unchanged. Needs `--moe-precast-input` (refused without it); works with two lanes, MTP and vision. Confirmed bit for bit unchanged on an RTX 3090 (2026-11-10); decode speed, measured together with `--moe-precast-input`, median +2.49% (9 of 12 repetitions faster, range -1.20%..+12.16%) -- the best decode-side gain measured among the Basalt options so far | off (rows staged in shared memory) |
 | `--moe-precast-input` | cast each routed-expert call's input to A8 once (into the call's workspace, about 2.8 KiB a column) instead of in each of the 40 gate/up thread blocks per expert that read it. The same codes, so the output is designed to stay bit for bit unchanged; works with two lanes, MTP (the drafter's and the verification's calls too) and vision. The wide route of a prefill call casts its own copy as before. Confirmed bit for bit unchanged on an RTX 3090 (2026-11-10); on its own, decode speed was a wash (median +0.15%, range -4.88%..+19.91%) -- its real value is as the prerequisite for `--moe-gate-up-registers`' gain | off (each block casts its columns) |
@@ -631,9 +661,9 @@ can read high or low next to its neighbours.
 **The key.** The page itself is served without `--api-key`, since it holds no data, but everything
 it polls needs the key. If the server has one, the page says so: type the key into the field at the
 top and press Enter or **Use key**. The page sends it as `Authorization: Bearer` on its own
-requests and keeps it in the tab's session storage, so it survives a reload of that tab but not
-closing it; **Forget** clears it. `scripts/run.sh` and `scripts/run.bat` print a ready-to-open link ending in `#key=...`;
-the part after `#` is never sent to the server, and the page keeps the key for the tab and removes it from the address bar
+requests and saves it in the browser's local storage for that address (host and port), so it is still there after
+a reload, closing the tab or coming back weeks later; **Forget** clears it. Anyone using the same browser profile can read it from there. `scripts/run.sh` and `scripts/run.bat` print a ready-to-open link ending in `#key=...`;
+the part after `#` is never sent to the server, and the page saves the key and removes it from the address bar
 right away. The status endpoints still need the key. On a server without a key the
 [Host check](#host-and-origin-checks) applies to the page like every route, so open it by a name
 the server answers to (or an address); its requests go to its own origin, so they pass the Origin
@@ -669,7 +699,13 @@ once the request ends. A conversation is written to `DIR`
   been written, or changed since, is copied out and queued for the store just before its points are
   released, so it comes back by hydration instead of a full prefill, and
 - at shutdown, for every conversation not already stored, most recently used first, within
-  `--context-store-flush-seconds` (60 s).
+  `--context-store-flush-seconds` (60 s), and
+- when the router unloads the model (a model switch, `--unload-idle-seconds`, `POST
+  /models/unload`): the same write, with the same eligibility and size limits, before the model is
+  torn down, within the smaller of `--context-store-flush-seconds` and 20 s so a switch is not held
+  up. A failed write never stops the unload. One that runs out of time is logged, and the
+  shutdown write above still covers what is left as the Engine stops, as it did before; see
+  [Several models (router)](#several-models-router).
 
 With `--context-store-idle-seconds 0` there are no background writes; eviction and shutdown still
 write. The cache's eviction knows what the store holds: a conversation the store holds as it is now
@@ -1054,6 +1090,7 @@ max-context = 65536
 kv-dtype = rk8v4
 ; a boolean key is a flag; a model's section can drop it with false. A flag that is on by
 ; default (prefill-a8, cuda-graph, prefix-reuse) is turned off with its no- key, e.g. no-cuda-graph = true
+; an option whose value is a word like on or off is passed as written: mxfp8-experts = on, dspark-adaptive = off
 model-suspend = true
 
 [coder]
@@ -1092,6 +1129,31 @@ conversations) and is **unloaded** otherwise. `--sleep-idle-seconds N` and
 `--unload-idle-seconds N` apply the same transitions to idle models. A request for a model that is
 not loaded loads or wakes it, unless `--no-models-autoload`. A model whose Engine failed is unloaded
 once its requests are gone, so the next request loads it again.
+
+An unload leaves the machine as it found it. A model with a [context store](#context-store) first
+writes the conversations it retains that the store lacks (at most 20 s). A model that is asleep
+is not woken for it, neither by this write nor by the shutdown write as its Engine stops (waking
+it would claim the device memory the next model needs), so it loses only what its device alone
+held; a failed model writes nothing. Its Engine then stops, and the process gives the heap its loader and worker threads
+freed back to the system (`malloc_trim` on Linux): without that, glibc kept several GiB of freed
+memory in its per-thread arenas, and a large Flash-Next loaded next failed its RAM check. A load that
+fails does the same, so retries of a model that does not fit do not leave less RAM each time. Each
+logs one line, such as (the figures here are only an illustration):
+
+```text
+INFO  unloaded 'Qwen3.6-35B-A3B' | context store: 4 saved in 1.3 s | RAM 9.84 -> 1.02 GiB (8.82 GiB returned to the system); 0.61 GiB of heap still in use
+INFO  released failed load of 'Qwen3.8-Flash-Next-IQ3' | RAM 1.40 -> 1.02 GiB (0.38 GiB returned to the system); 0.61 GiB of heap still in use
+```
+
+"Heap still in use" is what the allocator still counts as allocated once the model is gone
+(`mallinfo2`): memory something outside the model still holds, which no trim can return. Nothing
+from the unloaded model is freed later, so the next model's RAM check sees what the line shows; if
+the RAM it needs is tight, the kernel may page that held memory out to swap while the model pins
+its experts, which can make a retry find more RAM than the first attempt did.
+
+`scripts/router-unload-ram-check.sh` measures it on a GPU: it loads one model, builds a conversation,
+switches to a second, and checks the router's RAM after the switch and that the first model's
+conversation was saved to its store and is reused when it loads again.
 
 The router answers llama.cpp's model API itself:
 
@@ -1397,6 +1459,12 @@ Output constraints reject custom stops. OpenAI errors use
 legal next token. Anthropic reports these through its `invalid_request_error` envelope.
 The `grammar` and `guided_*` aliases are not accepted.
 
+**Inkling-2-Mini** serves every mode above. Its turn is framed by control tokens, which the server places
+itself: the reasoning stays free text (a thinking budget's close included), and the constraint covers the answer
+from its first token to the model's end. Under a constraint Inkling-2 writes no tool call, even with tools active.
+Constrained requests run with `--spec dspark` and with several lanes (`--max-concurrency`); see the
+[Inkling-2 notes](maintainer/inkling2-model.md#output-constraints).
+
 Constrained responses include a NInfer `constraint` observation. `branch` is `undecided`, `content`,
 or `tools`; `complete` means the committed language can end, and `terminated` means it accepted EOS.
 A complete JSON value can therefore have `complete:true`, `terminated:false` and a length finish
@@ -1609,7 +1677,12 @@ does not match the model-held endpoint and can reuse only an earlier exact check
 Generated token segmentation can also differ from re-encoding the same text, limiting prefix reuse.
 
 `--chat-template FILE` selects a local Jinja template; by default, the server uses the template
-stored in the artifact. See the [CLI guide](cli.md#text-input) for an example.
+stored in the artifact. See the [CLI guide](cli.md#text-input) for an example. An artifact that
+still carries the unmodified Qwen3.6 or Qwen3.8 template (one converted without
+`--resource chat_template.jinja=...`) is detected at startup and served with the bundled NInfer
+template of that family instead. The stock template rejects a system message that is not first
+(`System message must be at the beginning.`); the bundled one renders it in place. The choice is
+made once per server, so cached prefixes are unaffected. `--chat-template FILE` still wins.
 
 Clients send a wider effort vocabulary than the maintained Qwen templates accept (`low`, `medium`,
 `xhigh`). This fork collapses `minimal` onto `low` and `high`/`max` onto `xhigh` before rendering,
@@ -1868,6 +1941,18 @@ Engine the conversation will be extended, and it keeps a private long-anchor che
 the prompt, so an agent loop with no new user turn between requests resumes from its previous request.
 Valid TTL/retention values are accepted, but NInfer does not
 promise their wall-clock residency; physical retention follows the resource scheduler.
+
+When the Host tier is full, a write competes for a place by what it would save:
+- **Proven entries are protected.** A prefix that a second request has used, such as shared
+  instructions, keeps its place against new one-off writes.
+- **A new, unproven write competes with other unproven entries.** It replaces one only when it
+  would save more prompt tokens than that entry would cost to recompute. A stream of one-off prompts
+  (labelling, say) therefore does not pay a Host write per request, whether or not the client sends
+  `mode:"explicit"`.
+- **Unused entries lose their claim with age.** An unproven entry's claim halves each time 32 full
+  turnovers of unproven writes pass without it being used. So a tier filled early by long one-off
+  prompts does not refuse newer ones forever: stale entries are replaced, oldest first. A long
+  prompt that is costly to recompute keeps its place longer than a short one.
 
 ## OpenAI Responses Core
 
@@ -2772,7 +2857,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--no-split-attention` | Inkling-2 only. Decode and DSpark verification split each attention column's keys into blocks of 256 by default (FP32, but the softmax sums run in another order, so the last bits differ past 256 visible keys; 1.4x decode at 1K context, 2.4x at 16K). This flag keeps the single-block kernel and reproduces earlier builds bit for bit; see [the Inkling-2 notes](maintainer/inkling2-model.md#split-decode-attention) | off (split) |
 | `--prefill-math tc\|fp32` | Inkling-2 only. Prefill forwards of 64 or more columns run on the FP16 tensor cores with FP32 accumulation by default (`tc`: about five times the FP32 prefill's speed; **lossy**, at the noise floor of an FP32 reordering of the sums). `fp32` keeps the exact FP32 prefill. With `--kv-dtype fp32` the default is `fp32`; an explicit `tc` there runs the tensor cores over FP32 rings (not exact). Decode is FP32 either way; see [the Inkling-2 notes](maintainer/inkling2-model.md#tensor-core-prefill) | `tc` (with `--kv-dtype fp32`: `fp32`) |
 | `--vram-headroom-mib N` | GPU memory kept free for the desktop and other programs: the Qwen3.8-Flash-Next expert cache leaves it, and on Qwen3.8 dense models it is what `--fit-context` keeps spare (a dense model refuses the flag without `--fit-context`) | Flash-Next: 512 with a display, 256 without; `--fit-context`: 256 |
-| `--ngram-volume`, `--expert-state`, `--no-expert-state`, `--default-expert-state`, `--ram-headroom-mib`, `--expert-cache-mib`, `--shared-expert-stream`, `--mtp-constrained`, `--mtp-joint-acceptance`, `--mtp-rows-verify`, `--ngram-prefetch`, `--hot-embedding-rows`, `--gdn-head-map`, `--moe-precast-input`, `--moe-gate-up-registers`, `--moe-fused-route`, `--cpu-verify-misses`, `--prefill-cpu-share`, `--cpu-verify-workers`, `--gdn-async-commit`, `--hc-int8`, `--hc-fused-read`, `--ngram-flag-wait`, `--partial-ram-residency`, `--ggml-decode-mma` | Qwen3.8-Flash-Next only; see [Qwen3.8-Flash-Next](#qwen38-flash-next-preview) | see there |
+| `--ngram-volume`, `--expert-state`, `--no-expert-state`, `--default-expert-state`, `--ram-headroom-mib`, `--expert-cache-mib`, `--shared-expert-stream`, `--mtp-constrained`, `--no-mtp-constrained`, `--mtp-joint-acceptance`, `--mtp-rows-verify`, `--ngram-prefetch`, `--gdn-head-map`, `--moe-precast-input`, `--moe-gate-up-registers`, `--moe-fused-route`, `--cpu-verify-misses`, `--prefill-cpu-share`, `--cpu-verify-workers`, `--gdn-async-commit`, `--hc-int8`, `--hc-fused-read`, `--ngram-flag-wait`, `--partial-ram-residency`, `--ggml-decode-mma` | Qwen3.8-Flash-Next only; see [Qwen3.8-Flash-Next](#qwen38-flash-next-preview) | see there |
 | `--spec mtp\|dflash\|dflash2` | speculative backend | off |
 | `--draft-tokens N` | `1..15` for MTP, DFlash and DFlash2 | unset |
 | `--lm-head-draft` | optimized proposal head; implied by `--spec`, accepted for compatibility | on with `--spec` |
@@ -2837,7 +2922,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--context-store-ttl-hours N` | remove sessions unused this long; `0` keeps them until space is needed | `168` |
 | `--context-store-idle-seconds N` | write a session unused this long, and changed since it was last written, in the background; `0` writes only at shutdown | `30` |
 | `--context-store-restore-seconds N` | time budget for restoring sessions at start-up (only those the directory holds; a bucket's are downloaded on request), and the longest a request waits for its stored session to be read back, a download included | `120` |
-| `--context-store-flush-seconds N` | time budget for writing sessions that are not yet stored at shutdown | `60` |
+| `--context-store-flush-seconds N` | time budget for writing sessions that are not yet stored at shutdown; a router unload writes them first within the smaller of this and 20 s | `60` |
 | `--context-store-peer DIR` | import the sessions another engine on this box keeps in its store directory, by hard link (repeatable; same volume; each engine needs its own `--context-store`); see [Two engines on one box](#two-engines-on-one-box). Requires `--context-store` | none |
 | `--context-store-peer-poll-ms N` | how often peer directories are looked at (at least 1) | `250` |
 | `--context-store-compress` | write new chunks zstd-compressed, in the directory and the bucket (about 8 % smaller; chunks of both forms are always read); see [Context store](#context-store). Requires `--context-store` | off |
@@ -3051,7 +3136,9 @@ the current running/prefill/decode-ready composition, nonzero waiting/materializ
 states, average decode batch, and Host-active time plus its fraction of the interval. Use JSONL for
 complete measurement analysis.
 Intervals with context materialization or retention activity are retained even when they contain no
-token execution; only fully idle intervals are omitted. Downstream measurement should prefer the
+token execution; only fully idle intervals are omitted. Host-work timers alone (the engine's idle
+maintenance and device waits, a few microseconds per interval) do not count as activity, so an idle
+server writes no throughput lines. Downstream measurement should prefer the
 raw counters and seconds over rounded stderr rates.
 
 ## Execution behavior

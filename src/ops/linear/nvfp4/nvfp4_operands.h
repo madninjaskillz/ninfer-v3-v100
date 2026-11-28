@@ -13,6 +13,8 @@ struct Nvfp4A16Operands {
     const std::uint8_t* scales;
     int rows, k, tokens;
     float alpha;
+    // A QPN-prepacked (Volta) weight: only ops/volta_dense reads its codes.
+    bool prepacked = false;
 };
 
 struct Nvfp4A4Operands {
@@ -32,7 +34,8 @@ inline Nvfp4A16Operands nvfp4_a16_operands(const Tensor& x, const Weight& w) {
             w.n,
             w.k,
             x.ne[1],
-            1.0f / w.weight_scale_divisor};
+            1.0f / w.weight_scale_divisor,
+            w.layout == QuantLayout::VoltaQpnPrepacked};
 }
 
 inline Nvfp4A4Operands nvfp4_a4_operands(const Weight& w, Nvfp4A4Workspace x, int tokens,

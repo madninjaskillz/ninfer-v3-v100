@@ -166,6 +166,110 @@ changes, both inside the shared kernel:
   are md5-identical. The sm_86 SASS of the kernel is identical with and without the change, so the
   RTX 3090 is unaffected by construction (not measured on a 3090).
 
+**Small-T attention on the tensor cores (`NINFER_SM70_VERIFY_ATTN_HMMA`, on by default in an
+`sm_70` build).** With the verify GEMVs flat (`--verify-a8`), long-context rounds were attention:
+at 42.7K tokens an MTP3 round spent 18.6 of its 46.5 ms in verify attention (nsys), because the
+`SimtDecode` path above serves one row tile (two tokens on the 27B), so a four-column verify ran as
+two two-token launches per layer, each re-reading the whole INT8 cache and doing PV as FP32 FMAs
+on the CUDA cores. `small_t_i8_hmma.cuh` serves 1..8 columns of the 27B geometry over the INT8 G64
+cache in one launch on `mma.sync.m8n8k4` (FP16 in, FP32 accumulate), with the fragment maps
+measured for `qsa/attention_wide_hmma.cu`:
+
+- One CTA per (KV head, split), the same partials (FP32 accumulator, natural-log m and l) and the
+  same reducer as the general kernel; the split capacity drops to 20 per KV head
+  (`kVoltaVerifyHmmaSplits`), one wave of one CTA per SM. Groups of warps (four, or two from six
+  columns, where a fourth spilled) take 16-key tiles in turn, double-buffered in shared memory, and
+  merge in shared memory at the end. Holding the next tile in registers instead took the kernel to
+  255 registers with spills and ran ~1.8x slower.
+- QK takes the Hadamard-rotated query in FP16 (per row, scaled by a power of two so its absmax
+  lands in [2^7, 2^8)) against the key codes widened exactly to FP16, summed per 64-group in FP32
+  and scaled by the group scale in FP32. PV folds the value scale into the probability,
+  A = FP16(p * vscale * 2^u), against the exactly widened value codes; u is set from the first tile
+  and moved only when a tile's largest scale x 2^u would leave [2^0, 2^15), and the rescale of the
+  running output is skipped when no row's maximum moved, which is most tiles.
+- QK on `dp4a` (the query quantized to INT8 per 64-group, as the CUDA-core path does) was built in
+  the same structure and measured no faster (T = 4 at 164K keys 2.81 vs 2.80 ms, T = 8 5.77 vs 5.49
+  in the one-stage form), so the FP16 query, which keeps more bits, is the one kept.
+- Routing (`causal_sm70_verify_hmma`, `launch.h`): five to eight columns at every key count; three
+  and four (two CUDA-core chunks) from 1,024 keys, two from 6,144 and one from 20,480, where the
+  CUDA-core kernel's lower fixed cost stops winning (table below). In the served model a four-column
+  call at a few hundred keys took 74 us against the two chunks' 60 (nsys, a 300-token code reply,
+  about 0.25 ms of a 30.5 ms MTP3 round), more than the op bench shows there, so the four-column
+  threshold sits at 1K, where the op bench has 53 against 69.
+  The route, the split capacity, the graph launch shape (route bit 19) and the launcher all read
+  the envelope's maximum visible keys, so a captured graph re-captures when the decode envelope
+  crosses a threshold. `NINFER_SM70_VERIFY_ATTN_HMMA=0` restores the previous routes exactly.
+  Outside `sm_70` builds the kernel is not compiled and the switch is always off, so the RTX 3090
+  path is unchanged by construction.
+
+Op level, 27B geometry, INT8 KV, appending entry, CUDA Graph, cold L2, us per layer call (median of
+20, best of two interleaved rounds; `ninfer_causal_softmax_attention_bench`, 200 W, 2026-11-24),
+previous route / tensor cores; "-" where the route keeps the CUDA-core kernel:
+
+| Columns | 1K keys | 4K | 16K | 40K | 160K |
+|---|---:|---:|---:|---:|---:|
+| 1 (plain decode, MTP drafter) | 28 / - | 57 / - | 141 / - | 313 / 325 | 1,909 / **1,146** |
+| 2 | 36 / - | 77 / - | 194 / **156** | 437 / **326** | 2,720 / **1,146** |
+| 3 | 63 / **53** | 143 / **89** | 340 / **189** | 757 / **431** | 4,637 / **1,613** |
+| 4 (MTP3 verify) | 69 / **54** | 154 / **89** | 387 / **189** | 872 / **427** | 5,435 / **1,596** |
+| 6 | 100 / **55** | 230 / **92** | 579 / **233** | 1,309 / **516** | 8,149 / **1,914** |
+| 8 (DFlash2 K7 verify) | 132 / **60** | 305 / **97** | 773 / **237** | 1,744 / **520** | 10,867 / **1,927** |
+
+A crossover sweep at one and two columns set the thresholds: one column runs 216 / 251 us at 24K
+keys and 486 / 782 at 64K on the two kernels, with 40,960 the one measured count where the CUDA-core
+kernel's split tier fits better (325 / 313); two columns cross between 4K (80 / 77) and 6K
+(89 / 92). The previous route's cost grows with the column count because each two-token chunk
+re-reads the cache; the tensor-core kernel reads it once, so its cost barely depends on the width.
+
+Accuracy, the decode-path KLD gate (`ninfer-perplexity --kld-write` / `--kld-base`) at long
+context: two 32,768-token chunks of PG-19 text (books 01 and 02), each prefilled to 16,384 tokens
+and then decoded, so every scored row attends over 16-32K keys; INT8 KV, FP16 GDN state; base = the
+FP32 linears (`--no-verify-a8`) with the previous attention route at T = 1:
+
+| Run | KLD mean | p99 | same top-1 | PPL |
+|---|---:|---:|---:|---:|
+| previous route, T = 4 | 6.21e-4 | 3.20e-3 | 98.90% | 7.9720 |
+| tensor cores, T = 4 | 6.16e-4 | 3.19e-3 | 98.83% | 7.9712 |
+| previous route, T = 8 | 6.35e-4 | 3.20e-3 | 98.91% | 7.9737 |
+| tensor cores, T = 8 | 6.18e-4 | 3.23e-3 | 98.86% | 7.9728 |
+| tensor cores, T = 1 (from 20,480 keys) | 5.27e-4 | 2.63e-3 | 99.00% | 7.9733 |
+| `dp4a` QK variant, T = 4 | 6.21e-4 | 3.33e-3 | 98.89% | 7.9708 |
+| previous route, T = 4, `--verify-a8` (the default) | 1.01e-3 | 5.20e-3 | 98.52% | 7.9756 |
+| tensor cores, T = 4, `--verify-a8` (the default) | 1.01e-3 | 5.09e-3 | 98.43% | 7.9767 |
+
+(base PPL 7.9720.) The kernel is as far from the T = 1 base as the previous route's own verify
+reordering is, at every width. The T = 1 row is its distance from the CUDA-core kernel at one
+column, which rounds the query to INT8 where this kernel keeps it in FP16. Greedy text therefore
+parts from master's at near-ties.
+
+End to end, `ninfer-serve` with the router's flags, 256 greedy tokens (`ignore_eos`) on exact-hit
+repeats of a PG-19 prompt, 200 W, against master `96b14bca` (with #609's split fix; MTP3 ABBA,
+three repeats a leg, the legs of each side within 0.05 tok/s; DFlash2 one leg each; plain from
+the same build pair), tok/s and ms per speculative round (generation time over rounds; a round
+emits its accepted drafts plus one):
+
+| Context | MTP3 | master | DFlash2 K7 | master | plain | master |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4,215 | 84.6 (31.4 ms) | 75.9 (32.3) | 85.4 (40.9) | 62.3 (44.0) | 43.7 | 43.7 |
+| 42,663 | 69.5 (36.3) | 53.0 (50.1) | 50.4 (48.2) | 37.3 (75.9) | 36.1 | 34.6 |
+| 172,487 | 56.7 (52.3) | 26.4 (109.6) | 34.9 (71.0) | 14.0 (184.6) | 24.2 | 20.7 |
+
+nsys at 42,663 tokens, MTP3: verify attention went from 18.6 ms of a 46.5 ms round (3,504 chunk
+launches of the CUDA-core kernel for 1,749 verify calls) to 5.8 ms (364 us a call). The greedy
+text differs from master's at every context of this prompt (near-ties; at 172K both summarise
+the same section in different words), and acceptance moved with it, so at 4K most of
+the tok/s gain is acceptance: the round itself is 3% (MTP3) and 7% (DFlash2) cheaper.
+
+Short prompts (the nine-prompt set, 300-7,230 tokens generated, same flags, ABBA): an MTP3 round
+costs the same as master's on the short replies (30.50 against 30.50 ms on `code`, 30.51-30.60
+against 30.49-30.58 on the others) and 2.8% less on the 7K-token `struct` reply (31.65 against
+32.55 ms, 126.3 against 122.8 tok/s). `code` and `struct` produce master's text token for token;
+the other seven replies differ after a few dozen tokens, and their tok/s moves with acceptance
+both ways (`story` 71.9 against 77.0, `fr` 78.9 against 80.8 on 176/367 against 179/360 accepted).
+DFlash2 K7 (eight-column verifies, which take the tensor cores at every length): `struct` 189.2
+against 177.4 tok/s with identical text; the others differ in text and range from `think` 115.2
+against 125.6 to `code` 142.6 against 136.6. Plain decode below 20K keys runs the same kernel as master.
+
 What is left in decode, by size: the GEMVs' gap to the read rate (~3.5 ms), the per-kernel
 overhead of ~690 launches per token (~1.2 ms of gaps plus ramp/tail), and the GDN recurrent update
 (~0.5 ms, 32% of its byte rate). The Q6 LM head (993 MB) runs on the streaming GEMV at 86% of the
@@ -202,6 +306,7 @@ round spent ~26 ms of ~50 in it against a ~19 ms read. Two changes:
 | before | 78.3 | | | |
 | + input projections on the streaming GEMV | 82.3 | 75.6 | 72.5 | 72.3 |
 | + tensor-core verify GEMV | 86.3 | 85.9 | 85.4 | 84.2 |
+| + int8 verify GEMV (`--verify-a8`; 2026-11-24, 200 W, master then 88.0 and 93.2) | 118.9 | | | 141.9 |
 
 **Two lanes (`--max-concurrency 2`).** Two lanes widen what one lane runs on the streaming
 kernels into calls the shape tables still sent to emulated Ampere mma: the MTP proposal head (Q4
@@ -285,6 +390,34 @@ are unchanged. The per-column work was the larger cost at verify widths:
 Bench pair at T = 1 / 4: 43.3 / 75.4 -> 41.2 / 60.9 us, bit-identical at T = 1-16. MTP3 decode
 72.4 -> 74.0 tok/s.
 
+The up kernel (`hc_up_collapse`) then grew ~3.2 us per verified column, against ~2.4 for the down
+kernel. Removing parts of it in the bench showed where (none of these variants is exact): the
+float4 reads of m from shared memory (~1 us a column: lane l's chunk is 32 bytes from lane l + 1's,
+a two-way bank conflict), and the per-column tail, four warp butterflies and lane 0's four sigmoids
+with an IEEE division each, issued while the other 31 lanes wait. On sm_70 (`kUpScatter`) m is
+stored in two planes as `Rn` is; the four butterflies are one reduce-scatter (at offset 16 each half
+of the warp keeps two streams, at 8 each quarter keeps one), which adds the same pairs of values, so
+each stream's sum has the butterfly's bits; and lanes 0, 8, 16 and 24 take the four sigmoids at once
+before lane 0 collapses them in the same order. Bitwise identical to the previous kernel at
+T = 1-16 with and without injects (checked against a copy of it). Bench up kernel at T = 1 / 4 / 8:
+16.6 / 26.6 / 39.2 -> 16.0 / 25.0 / 33.4 us; in the model, 27.2 -> 24.3 us a call over the code
+request's 110 calls a round (-0.32 ms a round). Flash-Next decode, ABBA at 200 W (router flags, tok/s
+story / code / Chinese / French / thinking): 80.7 / 123.2 / 78.9 / 71.7 / 100.0 -> 81.3 / 124.7 /
+79.6 / 72.1 / 101.0, same text.
+
+What did not help, all exact:
+- two W_down rows per warp in the down kernel (half the `Rn` reads per product, half as many CTAs
+  re-staging the residual, one CTA per SM): 4-14% faster in the bench, but 22.9 -> 26.4 us a call
+  in the model. Every one-CTA-per-SM shape measured lost in the model (8 columns a pass: 39 us);
+- the up kernel's weights decoded once instead of per column, or two columns a step: both spill
+  under the 64-register bound that two 512-thread CTAs per SM leave.
+
+Two other levers were measured and left alone. The draft head's 106,056 IQ4_XS rows are ~144 MB a
+step and take ~190 us, about 760 GB/s, already at the memory bound. And capping the window by
+measured verify cost would not pay on code: from the per-position acceptance of the code request,
+the rounds that offer a fifth to seventh draft accept most of them, and dropping those positions
+loses about as many tokens as the verify time it saves.
+
 MTP rounds with `--mtp-joint-acceptance` drafted `--draft-tokens` (3) steps every round, ~1.2 ms a
 step here, then verified the prefix the joint rule kept: over 96 rounds of the bench story, position
 2 was offered 46 times and position 3 only 10. `--mtp-staged-drafts` drafts one step at a time and
@@ -310,6 +443,44 @@ capability). Lapilli's lead on code and thinking was not its MTP weights or algo
 self-distilled MTP dense, converted and run here, was slower (code 115 against 119), and the experts
 are byte-identical; its UD-IQ2_XS target (IQ4_NL down projections in 26 layers) generates different
 text, which the drafter predicts better.
+
+**The draft vocabulary from the tokenizer (2026-11-25).** `--mtp-draft-vocab auto` on sm_70 now
+builds the list at load with `models::qwen4_exp::tokenizer_draft_vocab` (program.cpp) from the
+artifact's tokenizer: ids `[0, 65536)`, the ids in `[65536, 120000)` that `draft_vocab_cjk_bytes`
+accepts (any byte E3-E9, a whole full-width or Hangul character, or continuation bytes only: a CJK
+character split across tokens), and the added tokens; sorted, distinct, padded to an even count for the
+BF16 view of the rows. 90,068 ids against the Basalt list's 106,056. The Basalt list keeps every id
+below 32,768 and, above it, mostly CJK tokens, which is why French lost 0.4 tokens a round with it; the tokenizer's ids follow merge order, so a contiguous prefix covers every
+script's common tokens, and CJK needs the extra band because its characters merge late. Router flags,
+ABBA against master: code 126.6 -> 129.6 (3.90 -> 4.05 tokens a round), French 72.7 -> 77.2 (1.78 ->
+1.94), the same text. `tools/flash_next/draft_vocab.py` writes the same list from `tokenizer.json`
+(checked equal to the server's, id for id); `tokenizer` selects it on any card, a path reads a file.
+
+**Staged GGML verify GEMV (2026-11-24).** Flash-Next's dense linears (GDN and attention input and
+output projections, shared expert) are GGML blocks on `ggml_mmvq`, which was already a `dp4a` GEMV
+on Q8_1 activations: #600's int8 idea was there, and the verify columns still cost about 1 ms a
+round each. Profiled on the code request, the main stream's `ggml_mmvq` kernels took 6.3 ms of a
+round at about four columns (none of it overlapped), about three times the weight stream. A harness
+(L2-cold weights, chained calls) split the IQ4_XS 2560 x 6144 output projection's 36.6 us at T = 4:
+without the activation cast it took 22.2 us, the cast alone 16.9. Each of the 240 persistent CTAs
+casts all T x K inputs (two IEEE divisions per 32-value group), so the cast grows with T and repeats
+240 times. On sm_70 `ggml_q81_stage_kernel` now casts x once into the call's workspace in the
+shared-memory layout, and `ggml_mmvq_staged_kernel` (`mmvq_body`'s `Direct` form) reads it through
+L1 instead of staging it; the output projections (K = 6144) run one 512-thread CTA per SM, two rows a
+warp. Same cast, same per-row order: bit-identical, checked at T = 1-8 with and without the residual
+for IQ4_XS, IQ3_S and Q6_K. Harness at T = 2 / 4 / 8 (us, plain -> staged): IQ4_XS output
+24.8 / 36.7 / 51.9 -> 20.4 / 24.0 / 30.7, IQ3_S 28.0 / 39.7 / 55.2 -> 23.2 / 26.3 / 33.9, Q6_K
+46.2 / 56.7 / 80.5 -> 36.2 / 35.7 / 44.9; the K = 2560 attention query 29.7 / 38.0 / 55.5 ->
+30.0 / 35.2 / 50.8. Flash-Next decode, ABBA at 200 W against `NINFER_GGML_STAGED=0` (router flags,
+story / code / Chinese / French / thinking): 81.2 / 124.6 / 79.5 / 72.2 / 100.9 -> 81.9 / 126.7 /
+80.4 / 72.8 / 103.4, master's text in every run.
+
+What did not pay, all exact: two or four rows a warp sharing each activation load (spills, up to 3x
+slower); batching the cast's loads ahead of the arithmetic (slower); one CTA per SM without the stage
+kernel (the output projection 38.6 -> 27.7 us at T = 4, but the K = 2560 and 640 shapes lost); the
+staged route at K = 640 (the shared expert's down projection: 8.1 -> 10.2 us at T = 4, so it keeps
+the plain kernel). The pair kernels (GDN qkv + z, shared-expert gate + up) keep the plain route:
+`linear_pair` takes no workspace, and the stage gained them only 1-3 us.
 
 Working with the 3.3 GB/s eGPU link (Flash-Next, measured 2026-11-17):
 - In steady decode the link costs almost nothing: the expert cache hits 99.6-100% and
@@ -467,6 +638,100 @@ Never profile the Flash-Next server with `ncu` kernel replay: it backs device me
 RAM (~21 GB beside the 33 GB of pinned experts) and the OOM killer ends the server. Profile the
 kernels in a standalone bench or a test binary instead; `ncu`'s cold caches match the model's.
 
+### Decode: Qwen3.6-35B-A3B
+
+The 35B-A3B (40 layers, 30 GDN and 10 attention; 256 experts, top-8, intermediate 512) decodes
+plain at 6.8 ms a step on master (6.4 after the change below), and an MTP3 round (three draft steps, a T = 4 verify) took 17.5 ms on master.
+nsys over 276 story rounds (2026-11-25, 200 W) put the verify's Q6 output head first: 4.09 ms on
+`q6_a16_sliced_k_mma` (the table's T = 2-32 routes are `mma.sync`, emulated here), then the Q8
+mixer projections on the A16 streaming GEMV (~4.1 ms, 89 calls), the routed experts' small-T path
+(`d3_path_tiled` 3.4 ms, `d4_token` 2.2 ms, FP32 SIMT dequant), the Q4 draft head (3 x 0.30 ms) and
+attention (~1.0 ms). The head now tries `try_launch_q6_stream` first, as the 27B's does
+(`q6/shapes/n248320_k2048.cpp`); `linear_bench`, 200 W, us:
+
+| Tokens | 1 | 2 | 4 | 8 |
+|---|---:|---:|---:|---:|
+| master route | 893 | 4,537 | 4,095 | 4,073 |
+| streaming GEMV, A16 (`NINFER_STREAM_DP4A=0`) | 505 | 599 | 834 | 1,319 |
+| streaming GEMV, `dp4a` (the `--verify-a8` default) | 482 | 497 | 512 | 554 |
+
+Serve ABBA and KLD are in [tesla-v100.md](../tesla-v100.md#qwen36-35b-a3b): MTP3 +25-27% on every
+prompt, plain +5.4%. `NINFER_SM70_Q6_35_STREAM=0` keeps master's head.
+
+Next in that round were the Q8 mixer projections on the A16 streaming GEMV (~4.1 ms). The Q8
+rowsplit storage builds `dp4a` planes for every Q8 linear, but `Q8StreamFormat::kDp4aDrafterOnly`
+left the target's projections on A16. `try_launch_q8_verify_dp4a` (`stream_draft_dp4a.cuh`) now
+sends the identity-row Q8 calls of 2-8 columns (one pass, no token offsets) of shapes 12,288 x 2,048, 9,216 x 2,048 and 2,048 x 4,096 to the `dp4a`
+passes of eight when the stream registered `--verify-a8`; on the V100 artifacts only the 35B-A3B has
+Q8_G32 linears of those shapes (Inkling-2-Mini's are GGML `q8_0` at 2,304, the 27B's 5,120 wide).
+The pass loop moved into an ungated `launch_stream_dp4a_tokens` that the DFlash2 drafter's route
+shares. One-token calls stay on A16. MTP3 +5-14% on every measured prompt (ABBA in [tesla-v100.md](../tesla-v100.md#qwen36-35b-a3b)), at
++6.8e-4 decode-path KLD at four tokens. `NINFER_SM70_Q8_VERIFY_A8=0` keeps A16.
+
+A DFlash verify of six or seven drafts (seven or eight columns) at short contexts lost 2-4 ms a
+round to `causal_attention_prompt_i8_fa2_kernel`: `int8_family_prompt_keys` sends INT8-family verify
+widths 6-16 to the FA2 prompt kernel below per-width key limits measured on the RTX 3090 (288-1,024
+keys for the 35B's 16 heads under rk4v4), and on Volta that kernel is emulated `mma.sync`. For the
+16-head geometry on sm_70 the limits are now zero, so those launches take the sm_70 small-T routes
+(chunked CUDA-core small-T) at every key count: DFlash K7 rounds 25.5 -> 23.4 ms at the same
+acceptance, structured JSON 293 -> 319 tok/s. The 27B's 24-head geometry measured neutral (DFlash2
+K7 with n-gram copies, structured JSON 185.2 -> 185.9 at the same acceptance) and keeps its limits.
+`ninfer_qwen3_5_mtp_graph_profiles_test` (one route per graph profile) passes with the change.
+`NINFER_SM70_VERIFY_PROMPT_ATTN=1` restores the prompt route.
+
+Profiling this model under nsys needs a workaround: a cooperative `grid.sync` kernel (the GDN gating
+projection's split schedules) faults with `cudaErrorInvalidPc` under nsys on sm_70, master included,
+so profiles were taken with those schedules disabled in a local build and that kernel's time
+corrected by its op bench (14 us a call at T = 1-4). `NINFER_NO_COOPERATIVE_KERNELS=1`
+(`src/ops/common/cooperative_kernels.h`) now does this in any build: set it when running under nsys
+on sm_70 (docs/tesla-v100.md, "Profiling with nsys").
+
+### Prefill: Qwen3.6-35B-A3B
+
+A 4K-token prompt took 5.5 s (765 tok/s), of which the routed experts' prefill GEMMs (Q4 gate/up,
+Q5/Q6 down; `sparse_moe_prefill_kernels.cu`) were about 2.4 s: they decode into shared memory as
+BF16 and run Ampere's `mma.sync`, emulated here. `sparse_moe_prefill_hmma_sm70.cu` takes the same
+route-job list (one job per nonempty column tile of one expert), packed activations and outputs,
+and per 64-wide K step dequantises the 64-row weight tile to FP16 in shared memory (code x group
+scale, one rounding) and multiplies with WMMA m16n16k16, FP16 in, FP32 accumulation; the
+activations are staged as FP16 without scaling, exact for BF16 values in FP16's normal range. Gate
+and up rows of one intermediate row sit in one tile so the SwiGLU epilogue pairs them in shared
+memory. Prefill 765 -> 1,160 tok/s at 4.2K, 710 -> 1,000 at 13.4K; prefill-scored PPL (PG-19, 8,192
+context) 6.174 -> 6.173. `NINFER_SM70_MOE_PREFILL_HMMA=0` keeps the old kernels.
+
+The shared expert (Q8, gate/up 1,024 x 2,048 and down 2,048 x 512, every token) kept its `mma.sync`
+kernels until a profile of a 4K prefill with both changes below put them at 330 ms of 1.75 s. It
+now runs the same WMMA tile GEMM (`hmma_q8_shared_gate_up_kernel`, `hmma_q8_shared_down_kernel`):
+work items of 64 tokens by 32 intermediate (64 output) rows over the whole slice, Q8 code x group
+scale to FP16, and the default kernel's merge order in the down epilogue (destination + routed sum +
+shared scale x down). The adaptive window (47-52 tokens with a Q5/Q6 down) keeps the default
+kernels, which read the device-side job count. 2,409 -> 2,838 tok/s at 4.2K, 1,796 -> 2,017 at
+13.4K; prefill-scored PPL 6.171 -> 6.176. `NINFER_SM70_MOE_PREFILL_SHARED_HMMA=0` keeps the old
+kernels.
+
+All four WMMA kernels then moved from 64-row tiles (one 16 x 16 fragment pair per warp, each
+step's global loads waited on before its MMAs) to 128-row tiles: eight warps in a 4 x 2 grid,
+each 32 rows by 32 columns (four accumulators, two A fragments reused across the B fragments), and
+the next K step's raw codes, high bits, scales and activations loaded into registers before the
+current step's MMAs, decoded to FP16 only when stored to shared memory (`RawEight`). The staging
+and the FP32 result tile share one shared buffer. Each output still sums its 64-wide steps in the
+same order, so the output is bit-identical (`ninfer_sparse_moe_test` errors and prefill-scored PPL
+unchanged). In the 4K profile the routed gate/up took 8.4 ms a call at 2,560 blocks, about 8 TFLOPS.
+Prefill 2,840 -> 3,203 tok/s at 4.2K, 2,017 -> 2,208 at 13.4K.
+
+The Q8 mixer projections ran their own `mma.sync` kernels too. Per call at 4,096 tokens (nsys,
+200 W, before either change): the GDN input projection (12,288 x 2,048) 38.2 ms, the attention input
+projection (9,216 x 2,048) 28.4 ms and the output projections (2,048 x 4,096) 13.3 ms, against 2.55,
+1.92 and 1.03 ms for a cuBLAS FP16 GEMM of the same shape on this card. The cuBLAS prefill route's
+FP16 form (`kFp16Route`) now takes `Q8_G32_FP16` weights: `dequantise_q8_row_to_fp16` writes code x
+group scale with one rounding, the single-parent GDN and attention input projections scatter the
+parent's rows to their destinations through `w4_cublas_projection_launch`, and the output
+projections take `w4_cublas_add_launch` from `linear_add`. `models/qwen3_5/execution/parameters.cpp`
+sets `AllowPrefillCublas` on those four weights when `--prefill-cublas` is on (the V100 default), so
+decode and verify keep their kernels. With both changes prefill is 765 -> 2,411 tok/s at 4.2K and
+710 -> 1,794 at 13.4K (ABBA in [tesla-v100.md](../tesla-v100.md#qwen36-35b-a3b)); prefill-scored
+PPL 6.174 -> 6.171. `NINFER_SM70_Q8_PREFILL_CUBLAS=0` keeps the old kernels.
+
 ### Prefill
 
 The wide prefill GEMMs run on the tensor cores through cuBLAS, by default. The cuBLAS prefill
@@ -580,6 +845,18 @@ follow-up question to a 37K-token conversation (Qwen3.8-27B, MTP3, INT8 KV) went
 1.15-1.28 s to 0.11-0.24 s; greedy answers matched in four of five follow-ups (the fifth diverged
 at its third token, a near tie: -1.38 against -1.47), and the matched tokens' logprobs moved by at
 most 0.068.
+
+The packed codings (`rk8v4`, `rk4v4`) take the same route since 2026-11-25. The launcher appends
+through the shared INT8-family append (`kv_cache_append_batch_launch`, the kernel the prompt route
+uses), and `volta_flash_gather_kv_packed_kernel` expands the keys (rk8v4 INT8 codes, or rk4v4
+Lloyd-Max indices through `kv_cache_lloyd4_code`) times their G64 scale and the packed int4 values
+times their G32 scale into the same contiguous FP16 buffers; Q crosses the same normalized Hadamard
+as for INT8 G64. Before, those prompts ran the emulated FA2 kernel: on Qwen3.6-35B-A3B (rk4v4) it
+was 306 ms of a 1.75 s 4.2K prompt. Prefill 3,201 -> 3,984 tok/s at 4.2K, 2,211 -> 3,866 at 13.4K,
+1,098 -> 3,118 at 40.2K (on master before it: 987 -> 2,356 at 40.2K); the 27B with rk4v4 KV 403 ->
+904 at 40.2K. The staging costs 0.81 GiB more runtime reservation at 262,144 context. The op suite's flash-route error is the same as INT8 G64's (relative L2 at
+most 7.0e-3 at 33K keys, every coding); prefill-scored PPL with rk4v4 KV 6.198 -> 6.194.
+`NINFER_SM70_FLASH_PACKED_KV=0` keeps the FA2 kernel for them.
 
 Two costs come with it, both measured in the op suite. The kernel accumulates P x V in FP16 (as
 llama.cpp does on every tensor-core GPU), so its error grows with the key count: relative L2
@@ -740,15 +1017,16 @@ prompt's gate/up time drops 1,468 -> 1,387 ms, and its tiles are mostly full. Pr
 unchanged at 3.6-3.9K tokens: the compute stream waits on the expert uploads (4.3 s of copies over
 the 3.3 GB/s link). Prompt time improves ~6% at ~940 tokens (2.02 -> 1.87 s, two runs each).
 
-### Why there is no HMMA path yet
+### Why the shared kernels have no HMMA path
 
 The PTX `mma.m8n8k4` computes four independent 8x8x4 products per warp, one per octet (lanes
 4o..4o+3 and 16+4o..16+4o+3). Expressing a m16n8k16 with it needs the operands in the octet
-layout. With the m16n8k16 fragment layout the kernels already hold, that costs about 24 shuffles
+layout. With the m16n8k16 fragment layout the shared kernels hold, that costs about 24 shuffles
 per mma (so it is shuffle-bound at roughly the same rate as the emulation), or a zero-shuffle
-scheme that uses a quarter of the tensor work. The real fix is for the kernels that matter (the
-prefill GEMMs and attention) to hold Volta-layout fragments and use `wmma` or `m8n8k4` directly.
-That is a kernel rewrite, and it cannot be validated without hardware.
+scheme that uses a quarter of the tensor work. So the kernels that matter get Volta-only versions
+written in native `m8n8k4` fragments instead: the prefill GEMMs and Q4 linears above, prompt
+attention (`*_volta_flash.cu`), the wide QSA attention (`qsa/attention_wide_hmma.cu`) and the
+27B's small-T decode and verify attention (`causal_cache/small_t_i8_hmma.cuh`, "Decode").
 
 ## Compile-time facts (CUDA 12.8.1, `-arch=sm_70`)
 
@@ -759,6 +1037,14 @@ That is a kernel rewrite, and it cannot be validated without hardware.
 - The container the build was checked in cannot run the result (no GPU). `ptxas` accepted every
   kernel, so register caps, shared-memory limits and instruction support are all checked; what is
   not checked is anything that needs execution.
+- Register counts differ from the `sm_86` build, because the emulated MMA needs more of them. A
+  residency figure measured with `cuobjdump -res-usage` on `sm_86` does not hold here, and a
+  cooperative grid sized from it fails to launch. The Qwen3.6-35B-A3B GDN gating projection's
+  split-8/4/2 kernels are 74 registers on `sm_86` (three CTAs per SM) and 84-87 on `sm_70` (two),
+  so every prompt of 2,700-3,900 tokens, or with a chunk of that size, stopped the server with
+  `cudaErrorCooperativeLaunchTooLarge` (2026-11-25). The launch now also asks
+  `cudaOccupancyMaxActiveBlocksPerMultiprocessor` and splits the token range to the smaller of the
+  two figures; `ninfer_gdn_gating_proj_test` covers the widths at each split's top.
 
 ## What is verified
 
@@ -791,22 +1077,206 @@ sensible text means the kernels are right, and the log carries decode and prefil
 Models the port is meant to run: Qwen3.8-27B, Ternary Bonsai 2 27B, Qwen3.6-35B-A3B and
 Qwen3.8-Flash-Next. A 32 GB V100 holds the 27B (19 GiB) with room for KV; the Bonsai 27B is 8.9 GiB.
 
+**Flat-cost verify on int8 activations (`--verify-a8`, on by default in an `sm_70` build).** The
+SIMT streaming GEMV pays one FFMA per weight per token and the tensor-core one above only covers
+some Q4 shapes, so a round's GEMV time still grew with its width: an MTP3 round cost ~43 ms and a
+DFlash2 K = 7 round ~80 ms against 23.3 ms for a plain step. `ops/linear/common/stream_dp4a.cuh`
+serves every Q4 / Q5 / Q6 streaming call of 1..8 tokens instead (the input projections, `linear_add`,
+SwiGLU, plain linears and the Q6 LM head):
+
+- each CTA quantises its staged activation to int8, one FP32 scale per 32 values and token (absmax /
+  127, llama.cpp's q8_1), and stores the slice's sum beside it;
+- the format turns a packed word of eight weights into two words of four biased unsigned bytes
+  (`dp4a_word`: 3 instructions for Q4, more for Q5's high plane and Q6's pairs), and each token
+  then costs one `dp4a` per four weights. The bias times the slice sum seeds each chain, so the
+  integer dot product is exact; the group scale and the activation scale apply in FP32 per slice;
+- about 0.4 + 0.45 T instructions per weight instead of 1.5 + 1.25 T, so the kernel stays at the
+  weight stream through T = 8; past 8 tokens the tile GEMM serves as before;
+- every token's sum is formed in the same order at any width: the K chunk is a function of K only,
+  lanes own fixed slices, the warp reduces a chunk, and chunks add in order. A token's result is
+  bit-for-bit the same at T = 1 as in an eight-token verify. End to end that does not make
+  speculative output equal plain decoding's: verify attention and the GDN recurrence still differ
+  by width, as before. On six greedy prompts (300-1,200 tokens) MTP3 and plain decoding gave the
+  same text on 0 of 6 (1 with DFlash2) against 2 of 6 on master, and parted after 56-1,522
+  characters; MTP3 and DFlash2 gave the same text on 1 of 6 (master: 1). `--no-verify-a8` gave
+  master's MTP3 text on all six.
+
+Microbenchmark, cold L2, us per call at T = 1 / 4 / 8 (`ninfer_linear_bench --sweep 1:8:1`, 200 W):
+
+| Shape | SIMT (before) | int8 `dp4a` |
+|---|---|---|
+| Q4 34816 x 5120 (gate/up) | 122 / 172 / 305 | 121 / 131 / 144 |
+| Q4 6144 x 5120 | 29 / 47 / 83 | 29 / 34 / 44 |
+| Q4 5120 x 17408 (down) | - / 108 / 185 | - / 86 / 112 |
+| Q5 5120 x 6144 | - / 61 / 95 | - / 39 / 47 |
+| Q6 248320 x 5120 (head) | 1,228 / 2,086 / 3,772 | 1,195 / 1,260 / 1,310 |
+
+(- : the bench's T = 1 call of that shape does not take the streaming route.)
+
+Accuracy, the decode-path KLD gate (`ninfer-perplexity --kld-write` / `--kld-base`, 17 chunks of 512
+tokens from four held-out domains, INT8 KV, FP16 GDN state; base = the FP32 kernels at T = 1):
+
+| Run | KLD mean | p99 | same top-1 | PPL |
+|---|---:|---:|---:|---:|
+| FP32 kernels, T = 1 (base against itself) | 0 | 4e-5 | 100% | 3.6102 |
+| FP32 kernels, T = 8 (master's own verify reordering) | 3.8e-4 | 3.0e-3 | 99.42% | 3.6116 |
+| int8, T = 1 | 7.2e-4 | 6.1e-3 | 98.87% | 3.6134 |
+| int8, T = 4 | 7.2e-4 | 6.2e-3 | 98.89% | 3.6156 |
+| int8, T = 8 | 7.8e-4 | 5.8e-3 | 99.19% | 3.6106 |
+
+That is about twice the FP32 reordering floor and a fifth of the Inkling FP16 tensor-core prefill
+(about 4e-3), so it is the default. `--no-verify-a8` (or `NINFER_STREAM_DP4A=0`) restores the FP32
+kernels; `NINFER_STREAM_DP4A=1` forces the route for op tests and A/B runs. The choice is per CUDA
+stream (`ops/linear/common/stream_a8.h`): a Qwen3.5-family model instance registers its ranks'
+streams with its own `verify_a8` for its lifetime (`runtime/engine/model_instance.cpp`), so two
+engines in one server keep their own settings, and a launch on any unregistered stream (other
+models, the op suites) keeps the A16 kernels. The op suites' `_stream_a8` variants run with the
+route forced, at a widened allowance (`with_stream_a8_allowance` in `tests/ops/op_tester.h`).
+
+An FP16 tensor-core form (`mma.m8n8k4`, exact FP16 weight integers, the activation scaled per token
+into [2^14, 2^15), FP32 accumulation per 64-weight group) was built first and measured slower than
+the int8 form at every width up to 8 (Q4 34816 x 5120: 152 / 179 / 182 us; 6144 x 5120: 34 / 54 /
+57 us). Turning the codes into FP16 pairs and applying the group scales costs about two
+instructions per weight however few tokens share them, against `dp4a`'s 0.4 + 0.45 T, and at one
+16-warp CTA per SM the kernel was latency-bound (25% occupancy, long-scoreboard stalls, 53-68%
+of DRAM bandwidth in `ncu`). 32-warp CTAs, two CTAs per SM and a three-deep load ring all
+measured slower. Lapilli's own FP16 variant of its `dense_mmvq` beats its `dp4a` form only from five
+columns on NVFP4 weights, and not on its 8-bit ones until 15 columns. It was not kept.
+
+**The DFlash2 drafter on int8 activations (`NINFER_DRAFT_A8`, on by default in an `sm_70` build).**
+With the verify GEMVs flat, the 27B's DFlash2 K = 7 round spent ~14 ms of its ~80 ms (master
+`63762a40`) in the block drafter itself, which runs every linear at the block width of eight
+columns: per layer (x5) the Q8 SwiGLU gate/up on `q8_a16_sliced_k_mma`, an `mma.sync` kernel written
+for `sm_80` and emulated on Volta (1.43 ms, about 6x its weight stream), and the Q8 attention input,
+output and down projections on the SIMT streaming GEMV (one FFMA per weight per token); then the Q4
+proposal head's top-k on `q4_ksplit_mma`, also emulated (3.2 ms). The target verifies every draft,
+so the drafter's numbers decide which tokens are proposed, not which are emitted, and may trade
+exactness for speed where the target's linears may not.
+
+`propose_dflash2_batch` holds an `ops::ScopedDraftA8` (`ops/linear/common/draft_a8.h`, a
+thread-local flag read at launch time, so captured graphs keep it) and the four drafter Ops route
+to `stream_dp4a.cuh`'s kernel inside it (`ops/linear/common/stream_draft_dp4a.cuh`): the Q8 attention
+input (`q8_dflash2_attn_input.cu`), the Q8 SwiGLU pairs (`q8_dflash2_linear_swiglu.cu`, gate and up
+rows as one item), the Q8 conv-add projections (`q8_dynamic_grouped_conv_add_materialized.cu`) and
+the Q4 proposal head (`linear_topk/q4.cu`, writing the K-split producers' keys so the same merge
+reduces them). The Q8 codes are signed int8 already, so `Q8StreamFormat::dp4a_word` is two byte
+permutes with no bias. Q8's form is marked `kDp4aDrafterOnly`: the verify route (`--verify-a8`) does
+not take it, so the MTP layer, the vision tower, Inkling-2-Mini and every other Q8 linear keep their
+kernels. `NINFER_DRAFT_A8=0` turns the route off, and the drafter then runs exactly master's kernels.
+Outside `sm_70` builds the kernel is not compiled and the scope changes nothing.
+
+Microbenchmark, cold L2, us per call (`ninfer_benches` with `NINFER_DRAFT_A8=0` / default, 200 W).
+The FP16 tensor-core column is a standalone `mma.m8n8k4` GEMV over the same row-split codes (FP16
+weights times the group scale through one HFMA2 per pair, FP32 accumulation, eight tokens, best of
+four launch shapes), without the SwiGLU pairing or the top-k epilogue, so it is a lower bound for
+that form:
+
+| Drafter Op (shape, width) | before | int8 `dp4a` | FP16 `mma.m8n8k4` |
+|---|---:|---:|---:|
+| SwiGLU gate/up, Q8 34816 x 5120, T = 8 | 1,440 | **247** | 329 |
+| SwiGLU gate/up, T = 4 | 1,513 | **234** | 329 |
+| attention input, Q8 6144 x 5120, T = 8 | 105 | **60** | 98 |
+| output projection + conv add, Q8 5120 x 4096, W = 8 | 71 | **44** | 58 |
+| down projection + conv add, Q8 5120 x 17408, W = 8 | 230 | **156** | 209 |
+| proposal head top-k, Q4 131072 x 5120, 7 columns | 3,338 | **598** | 1,678 |
+
+`dp4a` wins every shape. For Q8 it needs no weight decode at all; the tensor-core form still pays
+the codes' conversion to FP16 (one permute and one HFMA2 per two weights) and, at eight columns, is
+latency-bound rather than at the weight stream (329 us is 576 GB/s against `dp4a`'s 769). Per
+round that is about 9.4 ms less drafter time at K = 7 (5 x 1.34 ms in the layers, 2.7 ms in the
+head). Two-lane rounds (16 columns) run the route as two passes and still gain: at T = 16 the
+SwiGLU takes 489 against 1,422 us, the attention input 119 against 214, the down and output
+projections 306 / 84 against 466 / 140, and the 14-column head 1,174 against 5,942. Wider calls
+(the top-k past 16 columns, the attention input past 16 tokens) keep their old kernels, measured
+equal. The code request below confirms the per-round saving end to end (the same 371 drafts in ~53 rounds, 0.48 s
+less, 9.1 ms a round).
+
+Serve legs, ABBA in one session (`NINFER_DRAFT_A8=0` / on / on / `=0`), the router's flags, INT8 KV,
+`--ngram-draft-tokens 15`, 200 W, no thermal throttling, tok/s:
+
+| Prompt | DFlash2 K7 before | DFlash2 K7 | K7 adaptive 3 before | K7 adaptive 3 |
+|---|---:|---:|---:|---:|
+| code | 110.5-111.3 | **135.5-135.7** | 110.4-110.6 | 135.4-135.6 |
+| think | 102.3-103.0 | **125.0-125.2** | 102.3-102.4 | 125.1-125.2 |
+| story | 52.5-52.8 | 60.6-60.7 | 55.1-56.5 | 60.7 |
+| Chinese | 32.4-32.6 | 39.7 | 39.7 | 51.2 |
+| French | 55.6-56.0 | 68.3 | 56.4 | 72.9-73.0 |
+| conversation (T 0.6) | 75.0-75.3 | 85.7 | 64.2-73.6 | 81.3-81.4 |
+| structured JSON | 146.3-146.6 | **176.9-177.0** | 146.3-146.4 | 176.6 |
+| prose (T 0.6) | 56.5 | 69.5 | 59.3-60.0 | 77.3-77.4 |
+| conversation, greedy | 71.7-71.8 | 90.4 | 75.2-76.1 | 91.3 |
+
+Acceptance is unchanged on most prompts: code 246/371, Chinese 118/1,248, French 194/726, thinking
+242/399 and structured 6,318/6,392 drafts accepted at K = 7 with and without the route, and the
+greedy text of those five prompts is byte-identical. Story (187/775 before, 180/816 after) and the
+greedy conversation part from the text without the route, after 127 and 2,408 characters ("a man
+who had spent" against "the lighthouse keeper, who had spent"). That is the target's verify
+arithmetic, not the drafter's: a token's logits depend on how many columns its round carries
+(attention and the GDN recurrence by width, as above), so a different accept pattern can flip a
+near-tie. The drafter route is not needed to see it: without it, K = 7 and K = 7 with
+`--adaptive-draft-tokens 3` (the same kernels, a different window policy) give the same text on 2
+of 6 greedy prompts, and plain decoding matches K = 7 on 1 of 6. With the window policy fixed, the
+route keeps the text on 4 of 6 at K = 7 and 2 of 6 adaptive (code and thinking identical in every
+mode). MTP3 does not use the route and is unchanged (the same text on all nine prompts, the same
+speed within 0.1 tok/s).
+
+K = 8 does not pay on this card: nine verify columns pass the int8 verify GEMV's eight, and one
+leg with the route ran 33-116 tok/s (code 77.4, structured 115.7); with `--adaptive-draft-tokens 3`
+it ran code 113.0, structured 117.8, story 70.8, Chinese 53.7, French 74.8, prose 76.2. Per prompt
+the fastest setting measured is DFlash2 K = 7 for code (135.7), thinking (125.2) and structured
+output (177.0), K = 7 adaptive for the long greedy conversation (91.3), and MTP3 for story,
+Chinese, French and sampled prose and conversation (76.9-91.5).
+
+**Verifies past eight columns** (2026-11-25). A DFlash2 round of 9-32 columns (two lanes at K = 7,
+or K = 8-15) ran the target's Q6 output head, 248,320 x 5,120, on `q6_small_t_mma` (Ampere
+`mma.sync`, emulated): 9.86-9.98 ms at 9-16 tokens and 16.5-16.9 ms at 17-32, against 1.31 ms for
+the eight-token `dp4a` GEMV. `try_launch_q6_stream` now takes up to 32 tokens on the int8-activation
+verify route, as `dp4a` passes of eight over the same weights (`linear_bench`, cold, 200 W):
+
+| Tokens | 9 | 12 | 16 | 17 | 24 | 32 |
+|---|---:|---:|---:|---:|---:|---:|
+| before, us | 9,862 | 9,814-9,865 | 9,869-9,982 | 16,504-16,582 | 16,518-16,523 | 16,916-16,919 |
+| passes of eight, us | 2,494-2,495 | 2,573-2,575 | 2,629-2,640 | 3,822-3,829 | 3,958-3,967 | 5,302-5,304 |
+
+A token's `dp4a` sum does not depend on the pass width (stream_dp4a.cuh), so every column of a wide
+verify gets the logits the head computes for that token alone. Decode-path KLD at a 16-token window
+(two 32K-token PG-19 chunks, against the FP32 base): 7.04e-4 and 98.79% the same top-1 (PPL 7.9720)
+against master's 6.24e-4 and 98.90% (7.9707); the same text at one, four and eight tokens measures
+6.16e-4, 5.27e-4 and 6.18e-4. Serve legs, ABBA against master `3c6a616d`, the router's flags,
+`--ngram-draft-tokens 15`, 200 W, no thermal throttling:
+
+| | before | after |
+|---|---:|---:|
+| DFlash2 K7, two requests at once (story + code, 256 tokens each), total tok/s | 89.3-90.9 | **94.6-96.0** |
+| DFlash2 K15, code | 92.4-92.7 | **101.8** |
+| DFlash2 K15, structured JSON | 164.8-164.9 | **180.8** |
+| DFlash2 K15, Chinese / French | 20.8-20.9 / 33.5 | 22.9 / 36.8 |
+| DFlash2 K15, story / thinking / prose (T 0.6) | 31.6 / 59.5 / 37.3 | 35.1 / 68.3 / 39.7 |
+
+Code, Chinese, French and structured output keep their text at K = 15 (9.6-9.9% faster); story,
+thinking and the conversations part at near-ties, since the head's arithmetic at 16 columns changed.
+K = 7 is still the faster window on one request (structured 191.2-191.9 against 181.3-181.4 in the
+same session). `NINFER_SM70_Q6_STREAM_WIDE=0` keeps the old head.
+
+A 16-column form of the `dp4a` kernel itself (one pass instead of the tile GEMM for the Q4/Q5 linears)
+was built and measured first and lost everywhere but the head: 123 registers a thread (no spills),
+one CTA per SM, and K = 5,120 split into two chunks because sixteen tokens' int8 stage does not fit
+96 KB in one. At 16 tokens Q4 34,816 x 5,120 took 316-354 us against the tile GEMM's 261-280,
+Q5 5,120 x 17,408 217-240 against 204-213, Q4 4,096 x 5,120 77 against 57-58; on the head it took
+2.48 ms, no better than two exact passes of eight.
+
 ## Next, in order
 
 1. Run the full op suites (`scripts/v100_validate.sh --tests`); the linear, input-projection,
    `linear_add`, SwiGLU, GDN, MTP-round and attention suites have run.
 2. Measure small-T on the other models (MTP / DFlash verification on the 27B is done: see "Decode"), and re-pick the sm_86 route tables where an `mma`
    route loses to a SIMT one on Volta (`docs/maintainer/linear-tuning.md` has the method).
-3. Verify widths on the few-row matrices: the out projections (5120 x 6144) and the long down
-   projection (5120 x 17408) run at 35-55% of the weight stream at T = 4 in both streaming GEMVs
-   (the SIMT one stages K = 6144 in two chunks at four tokens; the tensor-core one has too few
-   rows in flight). At T = 4 the SIMT kernel is instruction-bound rather than short of loads in
-   flight: two slices in flight (`Unroll` 2) and 32-warp CTAs both measured slower (5120 x 17408
-   Q5: 150 -> 153 and 182 us; Q4: 119 -> 122 and 127 us), so a K-split, which only adds
-   parallelism, is not expected to help. The win would have to come from fewer instructions per
-   weight and token. Q5 on the tensor cores loses at T = 4 (above). Q6 (the verify LM head, 2 ms
-   of an MTP3 round) has no tensor-core form, and given Q5's result one is not expected to win
-   at T = 4.
+3. Verify widths past 8 tokens: the int8 streaming GEMV (above) holds 1..8 tokens at the weight
+   stream, so MTP up to seven drafts and DFlash2 up to K = 7 verify at about a plain step's GEMV
+   cost. Past eight the Q6 head now runs `dp4a` passes of eight, but the Q4/Q5 linears still take
+   the tile GEMM (1.2-1.9x the eight-token cost), and a 16-column `dp4a` kernel lost to it
+   ("Verifies past eight columns" above): a form that keeps sixteen tokens' int8 stage in one
+   K-chunk (smaller per-slice metadata) and fewer registers would be the next attempt.
 4. Kernel count: a plain decode step is ~700 kernels, and each short GEMV loses ~8 us to fill and
    drain between dependent kernels (Volta has no programmatic dependent launch), ~1-2 ms a token.
    Fusing the norms and small element-wise steps into their neighbours is the remaining decode

@@ -6,6 +6,8 @@
 #
 #   model             profiles
 #   qwen38-27b        tuned (default), int8, c8   <- recommended
+#   qwen38-27b-qad    tuned (default)      <- NVIDIA's NVFP4 QAD build of the same model: closer to
+#                                             full precision, slower decode (V100-measured; preview here)
 #   qwen36-35b-a3b    tuned (default)
 #   qwen38-flash-next tuned (default)      <- Qwen3.8-Flash-Next from the IQ2_XS GGUF (preview)
 #   qwen38-flash-next-iq3 tuned (default)  <- the same model from Unsloth's UD-IQ3_XXS GGUF (preview)
@@ -73,6 +75,16 @@
 # that falls short (IF THE CARD IS BUSY). The mtp set starts at 262,144 with two lanes even beside a
 # desktop.
 # `none` is the mtp set without speculation.
+#
+# Every qwen38-27b profile but `none` (not qwen38-27b-qad: its embedding is Q8) keeps only the token embedding's first 8,192 rows in VRAM (hot-embedding-rows in
+# the profile file): the rest of the table is read from pinned RAM, with the same output bit for bit
+# and no measured speed change, and the 622 MiB freed goes to the KV cache. NINFER_HOT_EMBEDDING_ROWS=0
+# keeps the whole table in VRAM; NINFER_EMBEDDING_Q4/Q6 turn it off (the server refuses the pair).
+#
+# SHARED POOL. NINFER_SPEC=mtp with NINFER_CONCURRENCY=3 or more caps each request at 131,072 tokens
+# and sizes the lanes' shared KV pool to the card (--kv-capacity auto --device-state-slots 0), so
+# several long agent sessions run at once instead of queueing behind a pool of one context. One and
+# two lanes keep the pool of one context.
 # The qwen3_8_27b.ninfer that download-model.sh fetches is the DFlash2 bundle and carries the MTP
 # weights too, so one file serves both.
 #
@@ -144,7 +156,7 @@
 #           NO_PREFIX_REUSE NO_PREFILL_A8 NO_PREFILL_CUBLAS NO_PREFILL_CUBLAS_PROJECTIONS CONTEXT_STORE_COMPRESS
 #           NO_EXIT_ON_ENGINE_FAILURE ADMISSION_FIT_CHECK PROGRESS_ANCHORS_SHARED MODEL_SUSPEND
 #           NO_AUTO_RESUME LM_HEAD_Q4 LM_HEAD_Q6 EMBEDDING_Q4 EMBEDDING_Q6 NO_EXPERT_STATE
-#           LOSSY_PREFILL_SCOUT_A4 REQUEST_LOG_LOSSY_DETAIL
+#           LOSSY_PREFILL_SCOUT_A4 REQUEST_LOG_LOSSY_DETAIL MTP_STAGED_DRAFTS NO_MTP_CONSTRAINED
 # NINFER_GRAFT (NAME=PATH;NAME=PATH, each --graft: prompt grafts and GGUF control vectors) and
 # NINFER_DEFAULT_GRAFT (--default-graft, NAME or NAME+NAME).
 # NINFER_LORA (NAME=PATH;NAME=PATH, each --lora) and NINFER_DEFAULT_LORA (--default-lora).
@@ -161,6 +173,7 @@ set -euo pipefail
 usage() {
   printf 'usage: %s <model> [profile]\n' "${0##*/}"
   printf '  qwen38-27b       tuned (default), int8, c8   (recommended)\n'
+  printf '  qwen38-27b-qad   tuned (default)      (NVIDIA NVFP4 QAD: higher accuracy, slower; preview)\n'
   printf '  qwen36-35b-a3b   tuned (default)\n'
   printf '  qwen38-flash-next tuned (default)      (preview)\n'
   printf '  qwen38-flash-next-iq3 tuned (default)   (preview, Unsloth UD-IQ3_XXS)\n'
@@ -171,6 +184,7 @@ profile="${2:-tuned}"
 case "$model_key" in
   -h|--help) usage; exit 0 ;;
   qwen38-27b)        artifact='qwen3_8_27b.ninfer';     title='Qwen3.8-27B' ;;
+  qwen38-27b-qad)    artifact='qwen3_8_27b_nvfp4_qad.ninfer'; title='Qwen3.8-27B (NVIDIA NVFP4 QAD)' ;;
   qwen36-35b-a3b)     artifact='qwen3_6_35b_a3b.ninfer'; title='Qwen3.6-35B-A3B' ;;
   qwen38-flash-next)  artifact='qwen4exp-iq2xs.ninfer';  title='Qwen3.8-Flash-Next (IQ2_XS)' ;;
   qwen38-flash-next-iq3) artifact='qwen4exp-ud-iq3xxs-mtp-vision.ninfer'; title='Qwen3.8-Flash-Next (Unsloth UD-IQ3_XXS)' ;;
@@ -286,9 +300,24 @@ case "$model_key/$profile" in
       none) spec_label='no speculation' ;;
     esac
     spec_args=()
-    CONTEXT="${NINFER_CONTEXT:-$default_context}"
     CONCURRENCY="${NINFER_CONCURRENCY:-$default_concurrency}"
-    KV_CAPACITY="${NINFER_KV_CAPACITY:-$CONTEXT}"
+    # SHARED POOL: MTP at three or more lanes serves several long sessions at once. A pool of one
+    # context (the default below) runs only as many of them as fit it, so here each request is
+    # capped at 131,072 tokens and the pool is sized to the card (--kv-capacity auto, with no device
+    # state slots beyond the active ones): four agent sessions of 75-84K tokens all ran at once
+    # (docs/performance.md, "Shared KV pool"). NINFER_CONTEXT sets the per-request cap,
+    # NINFER_KV_CAPACITY a fixed pool, NINFER_DEVICE_STATE_SLOTS the slots.
+    shared_pool=0
+    if [[ "$SPEC" == 'mtp' && "$CONCURRENCY" =~ ^[0-9]+$ ]] && (( CONCURRENCY >= 3 )); then
+      shared_pool=1
+      default_context=131072
+    fi
+    CONTEXT="${NINFER_CONTEXT:-$default_context}"
+    if (( shared_pool )); then
+      KV_CAPACITY="${NINFER_KV_CAPACITY:-auto}"
+    else
+      KV_CAPACITY="${NINFER_KV_CAPACITY:-$CONTEXT}"
+    fi
     KV_DTYPE="${NINFER_KV_DTYPE:-$(profile_value kv-dtype)}"
     PREFILL_CHUNK="${NINFER_PREFILL_CHUNK:-$(profile_value prefill-chunk)}"
     # N-gram copy drafting rides on DFlash2 and is on at one and two lanes: +42% decode at one lane on
@@ -312,12 +341,64 @@ case "$model_key/$profile" in
       --max-concurrency "$CONCURRENCY" --max-context "$CONTEXT" --kv-capacity "$KV_CAPACITY"
       ${spec_args[@]+"${spec_args[@]}"}
     )
+    if (( shared_pool )); then
+      profile_args+=(--device-state-slots 0)
+      spec_label="MTP$DRAFT_TOKENS + draft head"
+    fi
     tuned_overrides
     label="C$CONCURRENCY  |  context $CONTEXT  |  KV pool $KV_CAPACITY  |  $KV_DTYPE  |  $spec_label"
+    if (( shared_pool )) && [[ "$KV_CAPACITY" == 'auto' ]]; then
+      label="C$CONCURRENCY  |  context $CONTEXT per request  |  KV pool sized to the card  |  $KV_DTYPE  |  $spec_label"
+    fi
     prefill_note="Prefill: cuBLAS route, chunk $PREFILL_CHUNK"
     if [[ "$SPEC" == 'dflash2' ]]; then
       hint="Need a second lane?  NINFER_SPEC=mtp ${0##*/} $model_key  (slower decode)"
     fi ;;
+
+  qwen38-27b-qad/tuned)
+    # NVIDIA's quantization-aware-distilled NVFP4/FP8 weights: closer to BF16 than the Q4/Q5 mix, and
+    # slower to decode. MTP3 is the default. Since revision 2026-11-27 the artifact also carries the
+    # Q4/Q5 build's DFlash2 drafter (NINFER_SPEC=dflash2): faster on code and JSON, slower on prose
+    # (docs/tesla-v100.md). Overlay vision borrows its encode window from the speculative weights,
+    # so speculation stays on (NINFER_SPEC=none would need NINFER_VISION_RESIDENCY=resident).
+    # Measured on the Tesla V100 only; not yet on the RTX 3090.
+    SPEC="${NINFER_SPEC:-mtp}"
+    case "$SPEC" in
+      mtp|dflash2) ;;
+      *) printf 'NINFER_SPEC must be mtp or dflash2 for qwen38-27b-qad, got %s\n' "$SPEC" >&2; exit 2 ;;
+    esac
+    use_profile "qwen38-27b-qad-tuned-$SPEC"
+    DRAFT_TOKENS="${NINFER_DRAFT_TOKENS:-$(profile_value draft-tokens)}"
+    CONTEXT="${NINFER_CONTEXT:-262144}"
+    CONCURRENCY="${NINFER_CONCURRENCY:-2}"
+    KV_CAPACITY="${NINFER_KV_CAPACITY:-$CONTEXT}"
+    KV_DTYPE="${NINFER_KV_DTYPE:-$(profile_value kv-dtype)}"
+    PREFILL_CHUNK="${NINFER_PREFILL_CHUNK:-$(profile_value prefill-chunk)}"
+    spec_args=()
+    case "$SPEC" in
+      mtp) spec_label="MTP$DRAFT_TOKENS + draft head, two lanes" ;;
+      dflash2) spec_label="DFlash2 K=$DRAFT_TOKENS + draft head" ;;
+    esac
+    # N-gram copies ride on DFlash2, on at one and two lanes as for qwen38-27b.
+    default_ngram=off
+    if [[ "$SPEC" == 'dflash2' && ( "$CONCURRENCY" == '1' || "$CONCURRENCY" == '2' ) ]]; then
+      default_ngram=on
+    fi
+    case "${NINFER_NGRAM:-$default_ngram}" in
+      on)
+        [[ "$SPEC" == 'dflash2' ]] || { printf 'NINFER_NGRAM=on needs NINFER_SPEC=dflash2\n' >&2; exit 2; }
+        spec_args+=(--ngram-draft-tokens 15)
+        spec_label="$spec_label + n-gram copies" ;;
+      off) ;;
+      *) printf 'NINFER_NGRAM must be on or off, got %s\n' "$NINFER_NGRAM" >&2; exit 2 ;;
+    esac
+    profile_args=(
+      --max-concurrency "$CONCURRENCY" --max-context "$CONTEXT" --kv-capacity "$KV_CAPACITY"
+      ${spec_args[@]+"${spec_args[@]}"}
+    )
+    tuned_overrides
+    label="C$CONCURRENCY  |  context $CONTEXT  |  KV pool $KV_CAPACITY  |  $KV_DTYPE  |  $spec_label"
+    prefill_note="Prefill: cuBLAS route, chunk $PREFILL_CHUNK" ;;
 
   qwen36-35b-a3b/tuned)
     SPEC="${NINFER_SPEC:-mtp}"
@@ -649,7 +730,10 @@ if [[ "$profile" == 'tuned' ]]; then
   # and say so. 32,768 tokens is the smallest context still worth serving; below it the server
   # stops and says how much memory is missing.
   FIT_FLOOR=32768
-  if [[ "${NINFER_FALLBACK:-on}" != 'off' && -z "${NINFER_CONTEXT:-}${NINFER_KV_CAPACITY:-}" ]]; then
+  # A pool sized to the card (SHARED POOL above) needs no fit: --kv-capacity auto already takes what
+  # is free, and the server refuses the two together.
+  if [[ "${NINFER_FALLBACK:-on}" != 'off' && -z "${NINFER_CONTEXT:-}${NINFER_KV_CAPACITY:-}" &&
+        "${KV_CAPACITY:-}" != 'auto' ]]; then
     profile_args+=(--fit-context "$FIT_FLOOR")
     label="${label/context $CONTEXT/context up to $CONTEXT}"
   fi
@@ -681,7 +765,7 @@ passthrough_switch_flags=(
   no-prefill-a8 no-prefill-cublas no-prefill-cublas-projections context-store-compress no-exit-on-engine-failure
   admission-fit-check progress-anchors-shared model-suspend no-auto-resume
   lm-head-q4 lm-head-q6 embedding-q4 embedding-q6 lossy-prefill-scout-a4 request-log-lossy-detail
-  no-expert-state mtp-staged-drafts
+  no-expert-state mtp-staged-drafts no-mtp-constrained
 )
 env_name_for_flag() { printf 'NINFER_%s' "$(printf '%s' "$1" | tr 'a-z-' 'A-Z_')"; }
 for flag in "${passthrough_value_flags[@]}"; do
@@ -696,6 +780,19 @@ for flag in "${passthrough_switch_flags[@]}"; do
     *) printf '%s must be on or off, got %s\n' "$var" "${!var}" >&2; exit 2 ;;
   esac
 done
+# The qwen38-27b profiles keep only the token embedding's first 8,192 rows in VRAM (hot-embedding-rows in
+# the profile file; NINFER_HOT_EMBEDDING_ROWS=0 keeps the whole table there). The server refuses it
+# with a load-time embedding transcode or more than one device, so those turn it off unless the
+# caller asked for both, which is refused here.
+if [[ "${NINFER_EMBEDDING_Q4:-off}" == 'on' || "${NINFER_EMBEDDING_Q6:-off}" == 'on' ||
+      "${NINFER_DEVICES:-}" == *,* ]]; then
+  case "${NINFER_HOT_EMBEDDING_ROWS:-}" in
+    '') profile_args+=(--hot-embedding-rows 0) ;;
+    0) ;;
+    *) printf 'NINFER_HOT_EMBEDDING_ROWS cannot be combined with NINFER_EMBEDDING_Q4/Q6 or several NINFER_DEVICES; set it to 0\n' >&2
+       exit 2 ;;
+  esac
+fi
 
 if [[ -n "${NINFER_CHAT_TEMPLATE:-}" ]]; then
   profile_args+=(--chat-template "$NINFER_CHAT_TEMPLATE")
@@ -819,6 +916,21 @@ status="${PIPESTATUS[0]}"
 set -e
 if (( status != 0 )) && grep -q 'not enough free GPU memory' "$server_log"; then
   memory_advice
+elif (( status != 0 )) && grep -q 'minimum Engine runtime reservation requires' "$server_log"; then
+  # Automatic sizing (the shared pool) could not fit even one request's context beside the weights.
+  memory_advice
+elif (( status != 0 )) && grep -q 'requested Engine runtime reservation requires' "$server_log"; then
+  # A fixed context or KV pool was demanded and the card could not hold it beside the weights.
+  # NINFER_CONTEXT, NINFER_KV_CAPACITY and NINFER_FALLBACK=off each turn the fit off (see FIT above),
+  # so the advice names all of them rather than guessing which one was set. Only the "requested ..."
+  # message means this: automatic sizing fails with "minimum Engine runtime reservation requires ...",
+  # which is not a demand and needs different advice (free GPU memory), so it is matched by the
+  # full wording.
+  printf '\nThe context or KV pool this run asked for does not fit the free GPU memory next to the model at this concurrency.\n'
+  printf 'NINFER_CONTEXT, NINFER_KV_CAPACITY and NINFER_FALLBACK=off each turn off the automatic fit. Any of these will work:\n'
+  printf '  - unset NINFER_CONTEXT, NINFER_KV_CAPACITY and NINFER_FALLBACK, so the server picks the largest context that fits and says which\n'
+  printf '  - lower NINFER_CONCURRENCY (each lane reserves memory), or lower the context or KV pool you set\n'
+  printf '  - close other programs that use the GPU; `nvidia-smi` lists what is using it.\n'
 elif (( status != 0 && host_retry && HOST_CONTEXT_MIB > 0 )) &&
      grep -q 'cudaMallocHost failed' "$server_log"; then
   next_host_mib=$(( HOST_CONTEXT_MIB > 2048 ? HOST_CONTEXT_MIB / 2 : 0 ))

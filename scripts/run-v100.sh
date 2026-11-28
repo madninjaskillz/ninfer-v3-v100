@@ -3,6 +3,7 @@
 # Serve a model on one Tesla V100 (sm_70): run.sh with the V100's own defaults.
 #
 #   run-v100.sh <model> [profile]          e.g.  run-v100.sh qwen38-flash-next
+#                                                run-v100.sh qwen36-35b-a3b
 #
 # Every run.sh variable (NINFER_*) still applies and wins over what this script picks; run.sh's
 # header documents them. What this adds:
@@ -28,6 +29,17 @@
 #   - Qwen3.8-27B: MTP3 with INT8 KV (NINFER_SPEC=mtp, NINFER_KV_DTYPE=int8) instead of run.sh's
 #     DFlash2 with rk4v4. On the V100 MTP3 decodes 76 tok/s against DFlash2's 66 (code), and INT8
 #     KV is the cache validated on the card;
+#   - Qwen3.8-27B, NVIDIA's NVFP4 QAD (qwen38-27b-qad): run.sh's MTP3 profile with INT8 KV, as for the
+#     27B above. Served with the router's flags it decodes code at 90 tok/s and prose at 59 (the Q4/Q5
+#     27B: 110 / 77), for perplexity closer to full precision (docs/tesla-v100.md). NINFER_SPEC=dflash2
+#     (artifact revision 2026-11-27) runs the borrowed DFlash2 drafter: code 116, prose 47-64;
+#   - Qwen3.6-35B-A3B: run.sh's `tuned` profile (profiles/qwen36-35b-a3b-tuned-mtp.json: rk4v4 KV,
+#     MTP3 with the draft head and Q4 MTP experts, FP16 GDN state, cuBLAS prefill at chunk 4096) at
+#     two lanes instead of three (NINFER_CONCURRENCY overrides), with the Vision tower resident in
+#     VRAM instead of run.sh's overlay. Overlay refuses at startup here ("needs 2256 MiB of
+#     evict-ranked weights ... provide 1552 MiB"), so NINFER_VISION_RESIDENCY=overlay is refused
+#     before the server starts; NINFER_VISION=off serves text only. Startup fits the full 262,144-token
+#     context, MTP3 decodes about 240-300 tok/s, and images work (docs/tesla-v100.md);
 #   - Flash-Next prefill calls of up to 1024 tokens hand the CPU every expert miss it can take
 #     (--prefill-cpu-all-columns 1024; NINFER_PREFILL_CPU_ALL_COLUMNS=0 turns it off), and longer
 #     calls hand it cold experts routed up to 64 tokens at share 0.5 (--prefill-cpu-max-columns 64
@@ -84,10 +96,12 @@ root="$(cd -- "$script_dir/.." && pwd)"
 model_key="${1:-}"
 
 if [[ -z "${NINFER_SERVER:-}" ]]; then
-  # scripts/v100_build.sh's tree: BUILD_DIR, else its default $HOME/build-v100; then build-v100/
-  # beside or above the checkout, and a rented box's /workspace.
-  for candidate in ${BUILD_DIR:+"$BUILD_DIR/apps/ninfer-serve"} "$HOME/build-v100/apps/ninfer-serve" \
-                   "$root/build-v100/apps/ninfer-serve" "$root/../build-v100/apps/ninfer-serve" \
+  # scripts/v100_build.sh's tree: BUILD_DIR, else its default build-v100/ inside the checkout; then
+  # ~/build-v100 (that script's old default), build-v100/ above the checkout, and a rented box's
+  # /workspace.
+  # The release archive keeps ninfer-serve in the same directory as this script.
+  for candidate in "$script_dir/ninfer-serve" ${BUILD_DIR:+"$BUILD_DIR/apps/ninfer-serve"} "$root/build-v100/apps/ninfer-serve" \
+                   "$HOME/build-v100/apps/ninfer-serve" "$root/../build-v100/apps/ninfer-serve" \
                    "/workspace/build-v100/apps/ninfer-serve"; do
     if [[ -x "$candidate" ]]; then
       NINFER_SERVER="$(cd -- "$(dirname -- "$candidate")" && pwd)/ninfer-serve"
@@ -95,8 +109,8 @@ if [[ -z "${NINFER_SERVER:-}" ]]; then
     fi
   done
   if [[ -z "${NINFER_SERVER:-}" ]]; then
-    printf 'No sm_70 ninfer-serve found (looked in $BUILD_DIR, ~/build-v100, build-v100/ beside and\n' >&2
-    printf 'above the checkout, and /workspace/build-v100/). Build one with scripts/v100_build.sh, or\n' >&2
+    printf 'No sm_70 ninfer-serve found (looked in $BUILD_DIR, build-v100/ in the checkout, ~/build-v100,\n' >&2
+    printf 'build-v100/ above the checkout, and /workspace/build-v100/). Build one with scripts/v100_build.sh, or\n' >&2
     printf 'set NINFER_SERVER (or BUILD_DIR).\n' >&2
     exit 1
   fi
@@ -113,6 +127,24 @@ case "$model_key" in
   qwen38-27b)
     export NINFER_SPEC="${NINFER_SPEC:-mtp}"
     export NINFER_KV_DTYPE="${NINFER_KV_DTYPE:-int8}" ;;
+  qwen38-27b-qad)
+    export NINFER_KV_DTYPE="${NINFER_KV_DTYPE:-int8}" ;;
+  qwen36-35b-a3b)
+    # The Vision tower stays resident: overlay cannot borrow enough VRAM for an encode window on this
+    # model (it needs 2,256 MiB of evict-ranked weights; the 35B provides 1,552), and the server
+    # refuses to start with it. Resident fits beside the full context on a 32 GB card.
+    if [[ "${NINFER_VISION:-on}" == 'on' && "${NINFER_VISION_RESIDENCY:-resident}" == 'overlay' ]]; then
+      printf 'NINFER_VISION_RESIDENCY=overlay does not work for Qwen3.6-35B-A3B on a V100: the server needs
+' >&2
+      printf '2256 MiB of evict-ranked weights for a Vision window and the model provides 1552 MiB.
+' >&2
+      printf 'Unset it (the V100 default is resident), or set NINFER_VISION=off for text only.
+' >&2
+      exit 2
+    fi
+    export NINFER_VISION_RESIDENCY="${NINFER_VISION_RESIDENCY:-resident}"
+    # Two lanes, as validated on the card (2026-11-25); they share the one 262,144-token KV pool.
+    export NINFER_CONCURRENCY="${NINFER_CONCURRENCY:-2}" ;;
   qwen38-flash-next|qwen38-flash-next-iq3)
     # The tuned profile's CPU share (0.4) suits long prompts; calls of up to 1024 tokens give the CPU
     # every miss it can take instead, since their missed experts see a few tokens each and the CPU
@@ -144,9 +176,8 @@ case "$model_key" in
     # output): a round mostly needs one or two of the three drafts, and a step is ~1.2 ms here.
     export NINFER_MTP_STAGED_DRAFTS="${NINFER_MTP_STAGED_DRAFTS:-on}"
     # Up to seven MTP drafts a round instead of three (the same output), with the reduced draft head
-    # (--mtp-draft-vocab auto, the default here: <model>.draft-vocab from scripts/download-model.sh):
-    # code +3.5%, thinking +3%, story and Chinese level, French -14% (docs/tesla-v100.md). Measured on
-    # the IQ2_XS build only; NINFER_DRAFT_TOKENS=3 restores three.
+    # (--mtp-draft-vocab auto, the default here: a list derived from the model's tokenizer; see
+    # docs/tesla-v100.md). Measured on the IQ2_XS build only; NINFER_DRAFT_TOKENS=3 restores three.
     if [[ "$model_key" == 'qwen38-flash-next' ]]; then
       export NINFER_DRAFT_TOKENS="${NINFER_DRAFT_TOKENS:-7}"
     fi

@@ -38,6 +38,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -55,6 +56,8 @@ namespace ninfer::models::qwen4_exp {
 namespace execution {
 class Parameters;
 }
+
+class TierFile; // program/nvme_tier.h
 
 namespace detail {
 class ProgramImpl;
@@ -149,6 +152,8 @@ struct ContextReclaimPlan {
     [[nodiscard]] ContextDemotionBatch begin_kv_batch(runtime::ContextResourceUsage) const { return {}; }
     [[nodiscard]] std::uint64_t recovery_loss(std::span<const CheckpointHandle> removed,
                                               std::span<const CheckpointHandle> surviving) const;
+    [[nodiscard]] qwen3_5::PreparedRecoveryLoss
+    prepare_recovery_loss(std::span<const CheckpointHandle> retained) const;
 
 private:
     const detail::ProgramImpl* owner_ = nullptr;
@@ -476,6 +481,9 @@ struct ProgramOptions {
     // Its pinned bounce buffer (both halves) is context_bounce_bytes.
     std::uint64_t context_nvme_bytes = 0;
     std::filesystem::path context_nvme_path;
+    // The tier's file, opened where the tier was planned (beside the RAM ledger, before the weights
+    // load), so the Program does not reopen it; null: the Program opens context_nvme_path itself.
+    std::shared_ptr<TierFile> context_nvme_file;
     std::uint64_t context_bounce_bytes = 128ULL << 20;
     // Each MoE block's shared expert on a side stream beside the routed experts (high priority in
     // eager calls; graph replays ignore it) (execution::ForwardOptions::shared_expert_stream).
@@ -613,6 +621,23 @@ struct NgramFlagPlan {
 // leaves fewer than two ids.
 [[nodiscard]] std::vector<std::int32_t> load_draft_vocab(const std::filesystem::path& path, std::int32_t public_tokens);
 
+// The draft vocabulary derived from the tokenizer (--mtp-draft-vocab auto on a Tesla V100, or
+// "tokenizer"): every id below kDraftVocabCommonIds (byte-level BPE ids are in merge order, so these
+// are the most frequent pieces: code, English and the other Latin-script languages), the ids in
+// [kDraftVocabCommonIds, kDraftVocabCjkEnd) that are CJK text (draft_vocab_cjk_bytes), and every added token
+// id (`added_ids`: role markers, think and tool tags). `token_bytes(id)` is the id's decoded bytes.
+// Ids outside [0, public_tokens) are dropped; the result is sorted, distinct and padded to an even
+// count as load_draft_vocab does. The same tokenizer gives the same list on every run.
+inline constexpr std::int32_t kDraftVocabCommonIds = 65536;
+inline constexpr std::int32_t kDraftVocabCjkEnd    = 120000;
+// A token's bytes are CJK text when they hold a UTF-8 lead byte E3-E9 (U+3000-U+9FFF: CJK symbols,
+// kana, ideographs), a whole full-width form (U+FF00-U+FFEF) or Hangul syllable (U+AC00-U+D7AF), or
+// only continuation bytes (the tail of a split CJK character).
+[[nodiscard]] bool draft_vocab_cjk_bytes(std::string_view bytes) noexcept;
+[[nodiscard]] std::vector<std::int32_t> tokenizer_draft_vocab(std::int32_t public_tokens,
+                                                              const std::function<std::string_view(std::int32_t)>& token_bytes,
+                                                              std::span<const int> added_ids);
+
 // ProgramDevicePlan::steering of these options: FP32 [vectors][layers][hidden]; 0 without a vector.
 [[nodiscard]] std::uint64_t plan_steering(const ProgramOptions& options, const TextConfig& config);
 
@@ -671,6 +696,22 @@ void require_shared_expert_workspace(std::uint64_t need, std::uint64_t planned, 
 // verification (1 + mtp_draft_tokens columns, gdn_records_spec), 256-byte aligned; 0 without MTP.
 [[nodiscard]] std::uint64_t plan_gdn_record_bytes(const ProgramOptions& options, const TextConfig& config);
 
+// The context cache's slab layout, from the Program's plan alone (no device, no weights): a record
+// is one KV page of every attention layer's five planes; a checkpoint's image (the lane's state,
+// its MTP residual and its logits) takes image_slabs records. Program::setup_context_cache sizes its
+// tiers with it, and the startup RAM ledger asks it whether a tier can open, so both apply one rule.
+struct CheckpointGeometry {
+    std::vector<std::array<std::size_t, 5>> record_planes; // each layer's plane offsets in a record
+    std::size_t page_kv_bytes = 0;
+    std::size_t record        = 0;
+    std::size_t image_saved = 0, image_logits = 0, image_bytes = 0;
+    std::uint32_t image_slabs = 0;
+    // Records a tier of `bytes` holds (at most UINT32_MAX / 2).
+    [[nodiscard]] std::uint32_t slabs(std::uint64_t bytes) const noexcept;
+    // Whether such a tier holds two checkpoints: the least a context cache tier opens with.
+    [[nodiscard]] bool holds_two_checkpoints(std::uint64_t bytes) const noexcept;
+};
+
 class Program {
 public:
     Program(const execution::Parameters& parameters, DeviceContext& device, ProgramOptions options);
@@ -685,6 +726,10 @@ public:
     [[nodiscard]] static ProgramDevicePlan plan_device(const ProgramOptions& options, const TextConfig& config,
                                                        std::uint32_t public_tokens,
                                                        std::span<const std::uint64_t> record_strides);
+    // The context cache's slab layout a Program with these options would use (see CheckpointGeometry).
+    [[nodiscard]] static CheckpointGeometry plan_checkpoint(const ProgramOptions& options, const TextConfig& config,
+                                                            std::uint32_t public_tokens,
+                                                            std::span<const std::uint64_t> record_strides);
     [[nodiscard]] const ProgramDevicePlan& device_plan() const noexcept;
     // How the expert frames were sized at construction.
     [[nodiscard]] const VramSizing& vram_sizing() const noexcept;
@@ -722,6 +767,8 @@ public:
                                                              std::uint32_t target) const;
     [[nodiscard]] std::uint64_t checkpoint_recovery_loss(std::span<const CheckpointHandle> removed,
                                                          std::span<const CheckpointHandle> surviving) const;
+    [[nodiscard]] qwen3_5::PreparedRecoveryLoss
+    prepare_checkpoint_recovery_loss(std::span<const CheckpointHandle> retained) const;
     [[nodiscard]] bool valid_checkpoint(CheckpointHandle checkpoint) const noexcept;
     [[nodiscard]] bool release_checkpoint(CheckpointHandle checkpoint) noexcept;
     // No pause, so no snapshot.

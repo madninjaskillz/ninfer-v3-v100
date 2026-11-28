@@ -1,3 +1,4 @@
+#include "cli/cli_main.h"
 #include "options.h"
 #include "product/logging/logging.h"
 #include "product/logging/pretty_format.h"
@@ -272,7 +273,7 @@ void print_generation_summary(const ninfer::GenerationResult& result,
 
 } // namespace
 
-int main(int argc, char** argv) {
+int ninfer_cli_main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--version") {
         std::cout << "ninfer " << ninfer::product::build_version() << '\n';
         return 0;
@@ -367,6 +368,7 @@ int main(int argc, char** argv) {
             logger->warn("{}", ninfer::product::format_pretty_text(event.message));
         };
         engine_options.mlp_a8_decode            = cli.mlp_a8_decode;
+        engine_options.verify_a8                = cli.verify_a8;
         engine_options.prefill_a8               = cli.prefill_a8;
         engine_options.prefill_cublas           = cli.prefill_cublas;
         engine_options.prefill_cublas_projections = cli.prefill_cublas_projections;

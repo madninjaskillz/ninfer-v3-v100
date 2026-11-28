@@ -21,7 +21,9 @@ using namespace ninfer::test::input_projection;
 namespace {
 
 // This criterion belongs to the complete A16 fused projection/conv/snapshot Op.
-constexpr ReductionCriterion kGdnInputProjConvSnapshotA16Tolerance{3.15e-3, 4.0e-3, kBf16GrossRelativeFloor};
+// Widened under NINFER_STREAM_DP4A=1 (the _stream_a8 variant), like the other A16 suites.
+const ReductionCriterion kGdnInputProjConvSnapshotA16Tolerance =
+    with_stream_a8_allowance({3.15e-3, 4.0e-3, kBf16GrossRelativeFloor});
 constexpr ReductionCriterion kGdnInputProjConvSnapshotA4Tolerance{0.16, 4.0e-3, 0.16};
 constexpr ReductionCriterion kFp8GdnInputProjConvSnapshotA16Tolerance{1.0 / 256.0, 1.0 / 256.0,
                                                                       2.0 / 256.0};
@@ -798,8 +800,9 @@ int run_q8() {
     DevicePackedWeight parent(
         quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, 12288, kHidden, 727U));
     int failures = 0;
-    // Representative registered T values around every current execution boundary.
-    for (const std::int32_t tokens : {1, 2, 17}) {
+    // Representative registered T values around every current execution boundary. 9, 12 and 16
+    // are the fused split-K conv's widths past one streaming-GEMV pass (sm_70 used to split them).
+    for (const std::int32_t tokens : {1, 2, 8, 9, 12, 16, 17}) {
         const std::int32_t initial_slot = tokens == 2 ? 0 : tokens + 1;
         failures += run_q8_case(parent, tokens, initial_slot);
     }
@@ -938,6 +941,12 @@ int run_nvfp4() {
 
     int failures = 0;
     failures += run_nvfp4_case(parent, 1, ops::LinearPolicy::A16Only, 2);
+    // Above 16 tokens A16 projects through the MMA route and runs the conv post-pass: the only
+    // wide route where NVFP4 has no tensor-core path (sm_70, sm_80-89; TODO.md section 1).
+    for (const auto [tokens, initial_slot] :
+         {std::pair{17, 0}, std::pair{128, 3}, std::pair{1024, 1025}}) {
+        failures += run_nvfp4_case(parent, tokens, ops::LinearPolicy::A16Only, initial_slot);
+    }
     for (const auto [tokens, initial_slot] : {std::pair{3, 4}, std::pair{4, 5},
                                               std::pair{17, 0}, std::pair{1024, 1025}}) {
         failures += run_case_allowing_arch_skip(
@@ -1187,11 +1196,29 @@ int main() {
     }
     const std::size_t nvfp4_a4_4 = ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
         QType::NVFP4, 16384, 5120, ops::LinearPolicy::AllowA4, 1, 4, 4);
-    if (ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-            QType::NVFP4, 16384, 5120, ops::LinearPolicy::A16Only, 1, 1, 16) != 0 ||
+    // sm_70 composes A16 calls from two tokens (the streaming projection), so it reserves their
+    // projection there; elsewhere the fused small-T kernel needs none to 16.
+#if defined(NINFER_SM70)
+    const bool nvfp4_a16_small_ok =
+        ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+            QType::NVFP4, 16384, 5120, ops::LinearPolicy::A16Only, 1, 1, 1) == 0 &&
+        ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+            QType::NVFP4, 16384, 5120, ops::LinearPolicy::A16Only, 1, 1, 16) != 0;
+#else
+    const bool nvfp4_a16_small_ok =
+        ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+            QType::NVFP4, 16384, 5120, ops::LinearPolicy::A16Only, 1, 1, 16) == 0;
+#endif
+    if (!nvfp4_a16_small_ok ||
         ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
             QType::NVFP4, 16384, 5120, ops::LinearPolicy::AllowA4, 1, 1, 3) != 0 ||
         nvfp4_a4_4 == 0 ||
+        ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+            QType::NVFP4, 16384, 5120, ops::LinearPolicy::A16Only, 1, 1, 17) == 0 ||
+        ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+            QType::NVFP4, 16384, 5120, ops::LinearPolicy::A16Only, 1, 1, 17) !=
+            ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+                QType::NVFP4, 16384, 5120, ops::LinearPolicy::A16Only, 1, 17, 17) ||
         ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
             QType::NVFP4, 16384, 5120, ops::LinearPolicy::AllowA4, 1, 1, 4) != nvfp4_a4_4) {
         std::cerr << "NVFP4 snapshot interval did not preserve its A16/A4 route boundary\n";

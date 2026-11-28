@@ -30,6 +30,36 @@ or very nearly shipped a broken archive.
    `gh release create vX.Y.Z-rtx3090 <zip> <tar.gz> <both SHA256SUMS files> -R ashalliants/ninfer-3090
    --notes-file docs/release-notes/RELEASE_NOTES_X.Y.Z.md --title "..." --latest`.
 
+### The Tesla V100 archive (from v0.19.0)
+
+The V100 is a first-class card, so every release also ships `ninfer-v100-linux-x64-<VERSION>.tar.gz` and
+`SHA256SUMS-vX.Y.Z-linux-v100.txt` (Linux only; V100s are datacentre cards). A build holds one architecture,
+so it is a third build, from the same commit as the other two:
+
+- Configure a separate tree with `-DCMAKE_CUDA_ARCHITECTURES=70` (this is what `scripts/v100_build.sh` does),
+  CUDA 12.8 (the newest toolkit that still targets Volta), the same three targets, `-DNINFER_BUILD_BENCHMARKS=ON`.
+  Compiling needs no V100, so the 3090 PC builds it under WSL beside the `sm_86` tree.
+- Package: `NINFER_PACKAGE_TARGET=v100 NINFER_BUILD_ROOT=<that tree> scripts/package-release.sh`. It refuses a
+  tree whose server holds no `sm_70` code (`cuobjdump`), ships `run-v100.sh` and `docs/release-archive-v100.md`
+  as the README, and writes the archive under the `ninfer-v100-linux-x64` name.
+- Verify the same way as the Linux archive (inner and outer checksums, `ldd`, `./ninfer-serve --help`), then
+  run `./run-v100.sh qwen38-27b` on a real V100 and serve one chat completion. The notes say so when that was
+  not done before publishing.
+- **Size.** v0.19.0's V100 tarball was 2,125,147,854 bytes, 22 MB under GitHub's 2 GiB asset limit (the `sm_70` server
+  carries more kernels than the 3090 one). v0.20.0's, with three separate binaries (`ninfer`, `ninfer-serve`,
+  `ninfer_bench`), was 2,246,329,497 bytes, 99 MB over. v0.20.0 shipped without `ninfer_bench`; from the next release
+  `ninfer` is a link to `ninfer-serve` (the server runs as the CLI when started under the name `ninfer`, see
+  `apps/serve/main.cpp`), so the archive holds two real binaries (`ninfer-serve`, `ninfer_bench`), about 750 MB
+  compressed each. `package-release.sh` probes the build and falls back to a separate `ninfer` for one without the CLI
+  mode. Check the size after packaging. Release trees build without `-lineinfo` (`NINFER_CUDA_LINEINFO`, OFF by
+  default; the packagers refuse a tree configured with it on) and, for the V100, without PTX (`NINFER_CUDA_PTX`,
+  `AUTO` by default, which is off for `70`; a V100 never runs the PTX, and `package-release.sh` refuses a V100 tree
+  that embeds it). Together
+  they took the V100 `ninfer-serve` from 1,473 MB to 448 MB (841 MB with `-lineinfo` dropped alone). The next lever:
+  `ninfer_bench` could join the same binary.
+- `package-release.sh`'s arch check once failed a good tree because `grep -q` closed the pipe early under `pipefail`;
+  it now captures `cuobjdump` output first.
+
 ### A default expert state (model releases)
 
 The binary archives ship no model files. When a model release should warm-start a fresh
@@ -69,7 +99,8 @@ Lt library alone is about 500 MB), so `docs/release-archive-linux.md` states the
 or newer (built on Ubuntu 24.04), the CUDA 12.8 runtime libraries including cuBLAS, FFmpeg 6, libcurl and libzstd.
 Check them with `ldd` on the new binaries and update the guide if they change.
 
-**Asset sizes.** Each executable is about 460-490 MB (every kernel is linked in). The Windows zip is about
+**Asset sizes.** Each executable was about 460-490 MB with `-lineinfo` (every kernel is linked in); release
+trees now build without it (`NINFER_CUDA_LINEINFO`, OFF by default), which makes them markedly smaller. The Windows zip is about
 1.5 GB with the cuBLAS DLLs and the Linux tar.gz about 1 GB. GitHub rejects release assets over 2 GiB, so
 watch the Windows zip if more DLLs are added.
 

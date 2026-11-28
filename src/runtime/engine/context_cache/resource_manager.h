@@ -5,6 +5,7 @@
 #include "runtime/contract/resources.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "runtime/engine/context_cache/prefix_index.h"
+#include "runtime/engine/context_cache/recovery_loss.h"
 #include "runtime/engine/context_cache/types.h"
 
 #include <algorithm>
@@ -411,7 +412,8 @@ public:
                     {.handle   = handle,
                      .ordinal  = ++ordinal_,
                      .priority = demand_priority(program.checkpoint_key(handle, summary.frontier)),
-                     .retained_at = ++clock_});
+                     .retained_at = ++clock_,
+                     .since       = unproven_turnovers_});
                 index_.insert(program, handle, summary.frontier);
             }
         } else {
@@ -448,7 +450,7 @@ public:
                     release_unreferenced(program, handle);
                     return;
                 }
-                owner->points.push_back({handle, summary.role});
+                owner->points.push_back({handle, summary.role, unproven_turnovers_});
                 index_.insert(program, handle, summary.frontier);
             }
         }
@@ -476,7 +478,8 @@ public:
                                .ordinal     = ++ordinal_,
                                .priority    = {},
                                .retained_at = ++clock_,
-                               .pinned      = true});
+                               .pinned      = true,
+                               .since       = unproven_turnovers_});
         }
         index_.insert(program, handle, summary.frontier);
     }
@@ -580,6 +583,10 @@ public:
         cursor.rights    = admission ? ReclaimRights{ReclaimPurpose::OptionalWrite} : rights;
         if (admission && !admission->demand.reused) {
             cursor.gain_limit = recovery_gain(program, *admission, surviving(program, {}));
+            // One unproven write is one turn of a pool of this size, so the clock counts pool
+            // turnovers however the pool grows or shrinks between decisions.
+            unproven_turnovers_ +=
+                kTurnoverUnit / std::max<std::size_t>(1, unproven_pool_size(program));
         }
         return cursor;
     }
@@ -660,9 +667,23 @@ public:
         return erase(program, handle, rights);
     }
 
+    // One turnover of the unproven pool on the unproven-write clock (unproven_turnovers_).
+    static constexpr std::uint64_t kTurnoverUnit = std::uint64_t{1} << 20;
+
+    // How many turnovers of the unproven pool (in kTurnoverUnit) a cached checkpoint has sat
+    // through since it entered the cache unproven (unproven_claim); nullopt when the cache does
+    // not hold it. For tests and diagnostics.
+    [[nodiscard]] std::optional<std::uint64_t> unproven_age(Handle handle) const {
+        const auto since = recorded_since(handle);
+        if (!since) { return std::nullopt; }
+        return unproven_turnovers_ > *since ? unproven_turnovers_ - *since : 0;
+    }
+
     // Victim selection reuses each candidate's facts across the plans of one reclaim. The tests turn
     // this off to prove the answers are identical either way; production never does.
     void set_candidate_memo(bool enabled) noexcept { candidate_memo_ = enabled; }
+    // The tests that measure what the memo saves need every plan priced, so they lift the cap.
+    void set_reclaim_pricing_work_cap(std::uint64_t cap) noexcept { pricing_work_cap_ = cap; }
 
     [[nodiscard]] ReclaimProgress reclaim(Program& program, ContextResourceUsage shortage,
                                           std::span<const Handle> excluded = {}) {
@@ -705,6 +726,9 @@ public:
             std::vector<Handle> host_victims;
             std::optional<Admission> preservation;
             ActionRank rank;
+            // Candidate unions its Host victim search priced; the revalidation below may price no
+            // more (the same search over an unchanged cache prices exactly as many).
+            std::uint64_t search_work = 0;
         };
 
         const auto usage     = program.physical_usage();
@@ -723,118 +747,154 @@ public:
             return ReclaimProgress::Changed;
         }
 
-        std::vector<Action> actions;
-        actions.reserve(plans.demotions.size() + plans.releases.size());
-        for (auto& plan : plans.demotions) {
-            const auto units = useful(plan.released, shortage);
-            if (!units) { continue; }
-            auto facts = action_facts(program, plan.sources, cursor, evaluation);
-            if (!admits(program, plan.sources, facts, cursor.admission, cursor, evaluation, true)) {
-                continue;
+        // The step prices within its budget (kMaxReclaimPricingWork) first. The budget only bounds
+        // how long one step holds the Engine thread; it must never turn a step that can make
+        // progress into Blocked (an admission then drops its decision, and one with no resident
+        // beside it fails). So when the bounded pass finds nothing it can do and the budget left
+        // something unpriced, the step prices again in full, as it did before the budget existed.
+        for (const bool bounded : {true, false}) {
+            evaluation.exhausted = false;
+            std::vector<Action> actions;
+            actions.reserve(plans.demotions.size() + plans.releases.size());
+            for (const auto& plan : plans.demotions) {
+                const auto units = useful(plan.released, shortage);
+                if (!units) { continue; }
+                // Bound the step's pricing (see kMaxReclaimPricingWork). Plans are in cache
+                // order, so the ones left out are the least preferred victims' neighbours, and the
+                // next step plans again.
+                if (bounded && evaluation.work >= pricing_work_cap_ &&
+                    (!actions.empty() || evaluation.work >= 4 * pricing_work_cap_)) {
+                    evaluation.exhausted = true;
+                    break;
+                }
+                auto facts = action_facts(program, plan.sources, cursor, evaluation);
+                if (!admits(program, plan.sources, facts, cursor.admission, cursor, evaluation,
+                            true)) {
+                    continue;
+                }
+                auto preservation =
+                    preservation_admission(program, plan.sources, cursor, facts.priority);
+                // The same budget also stops a search part way, its opening retries included:
+                // one search over a Host tier of many small entries can price tens of thousands
+                // of unions.
+                evaluation.work_limit = !bounded         ? UINT64_MAX
+                                        : actions.empty() ? 4 * pricing_work_cap_
+                                                          : pricing_work_cap_;
+                const auto search_start = evaluation.work;
+                auto victims = demotion_host_victims(program, plan, excluded, preservation, cursor,
+                                                     evaluation);
+                evaluation.work_limit = UINT64_MAX;
+                if (!victims) { continue; }
+                auto rank = rank_action(program, plan.sources, facts, units, evaluation, true);
+                auto host_facts = action_facts(program, *victims, cursor, evaluation);
+                const auto host_rank =
+                    rank_action(program, *victims, host_facts, units, evaluation);
+                rank.loss            = host_rank.loss;
+                rank.waiting         = host_rank.waiting;
+                // Preserving a superseded branch is not itself evict-first work when it would
+                // displace other Host history.
+                rank.superseded = rank.superseded && (victims->empty() || host_rank.superseded);
+                rank.order      = std::max(rank.order, host_rank.order);
+                if (host_rank.priority.reused &&
+                    (!rank.priority.reused ||
+                     host_rank.priority.last_demand > rank.priority.last_demand)) {
+                    rank.priority = host_rank.priority;
+                }
+                actions.push_back({.demotion     = plan, // a second pass prices the plans again
+                                   .host_victims = std::move(*victims),
+                                   .preservation = std::move(preservation),
+                                   .rank         = rank,
+                                   .search_work  = evaluation.work - search_start});
             }
-            auto preservation =
-                preservation_admission(program, plan.sources, cursor, facts.priority);
-            auto victims =
-                demotion_host_victims(program, plan, excluded, preservation, cursor, evaluation);
-            if (!victims) { continue; }
-            auto rank       = rank_action(program, plan.sources, facts, units, evaluation, true);
-            auto host_facts = action_facts(program, *victims, cursor, evaluation);
-            const auto host_rank = rank_action(program, *victims, host_facts, units, evaluation);
-            rank.loss            = host_rank.loss;
-            rank.waiting         = host_rank.waiting;
-            // Preserving a superseded branch is not itself evict-first work when it would
-            // displace other Host history.
-            rank.superseded = rank.superseded && (victims->empty() || host_rank.superseded);
-            rank.order      = std::max(rank.order, host_rank.order);
-            if (host_rank.priority.reused &&
-                (!rank.priority.reused ||
-                 host_rank.priority.last_demand > rank.priority.last_demand)) {
-                rank.priority = host_rank.priority;
+            for (const auto& plan : plans.releases) {
+                const auto units = useful(plan.released, shortage);
+                if (!units) { continue; }
+                auto facts = action_facts(program, plan.sources, cursor, evaluation);
+                if (!admits(program, plan.sources, facts, cursor.admission, cursor, evaluation)) {
+                    continue;
+                }
+                auto rank = rank_action(program, plan.sources, facts, units, evaluation);
+                actions.push_back({.release = plan, .rank = rank});
             }
-            actions.push_back({.demotion     = std::move(plan),
-                               .host_victims = std::move(*victims),
-                               .preservation = std::move(preservation),
-                               .rank         = rank});
-        }
-        for (auto& plan : plans.releases) {
-            const auto units = useful(plan.released, shortage);
-            if (!units) { continue; }
-            auto facts = action_facts(program, plan.sources, cursor, evaluation);
-            if (!admits(program, plan.sources, facts, cursor.admission, cursor, evaluation)) {
-                continue;
-            }
-            auto rank = rank_action(program, plan.sources, facts, units, evaluation);
-            actions.push_back({.release = std::move(plan), .rank = rank});
-        }
-        std::stable_sort(actions.begin(), actions.end(),
-                         [](const auto& a, const auto& b) { return less_rank(a.rank, b.rank); });
-        for (std::size_t index = 0; index < actions.size(); ++index) {
-            const auto& action = actions[index];
-            if (action.demotion) {
-                if (!shortage.state_slots && action.host_victims.empty()) {
-                    // Preserve the ranked action order. Independent KV groups can share
-                    // one transfer transaction while every holder keeps its own rights.
-                    auto builder           = plans.begin_kv_batch(shortage);
-                    std::size_t components = 0;
-                    std::uint64_t released = 0;
-                    const auto needed =
-                        shortage.main_kv_pages ? shortage.main_kv_pages : shortage.backend_kv_pages;
-                    for (std::size_t next = index; next < actions.size() && released < needed;
-                         ++next) {
-                        const auto& candidate = actions[next];
-                        if (!candidate.demotion) {
-                            // These are alternative ways to reclaim physical resources.
-                            // A delete covered by earlier migrations adds no pages to this
-                            // deficit; keep it in actions for failure fallback, not the batch.
-                            if (builder.covers(*candidate.release)) { continue; }
-                            break;
-                        }
-                        if (!candidate.host_victims.empty()) { break; }
-                        if (!builder.append(*candidate.demotion)) { break; }
-                        ++components;
-                        released += useful(candidate.demotion->released, shortage);
-                    }
-                    if (components > 1) {
-                        if (const auto batch = builder.finish()) {
-                            auto facts = action_facts(program, batch->sources, cursor, evaluation);
-                            if (admits(program, batch->sources, facts, cursor.admission, cursor,
-                                       evaluation, true) &&
-                                program.start_demote(*batch)) {
-                                return program.has_context_transaction()
-                                           ? ReclaimProgress::Transferring
-                                           : ReclaimProgress::Changed;
+            std::stable_sort(actions.begin(), actions.end(), [](const auto& a, const auto& b) {
+                return less_rank(a.rank, b.rank);
+            });
+            for (std::size_t index = 0; index < actions.size(); ++index) {
+                const auto& action = actions[index];
+                if (action.demotion) {
+                    if (!shortage.state_slots && action.host_victims.empty()) {
+                        // Preserve the ranked action order. Independent KV groups can share
+                        // one transfer transaction while every holder keeps its own rights.
+                        auto builder           = plans.begin_kv_batch(shortage);
+                        std::size_t components = 0;
+                        std::uint64_t released = 0;
+                        const auto needed = shortage.main_kv_pages ? shortage.main_kv_pages
+                                                                   : shortage.backend_kv_pages;
+                        for (std::size_t next = index; next < actions.size() && released < needed;
+                             ++next) {
+                            const auto& candidate = actions[next];
+                            if (!candidate.demotion) {
+                                // These are alternative ways to reclaim physical resources.
+                                // A delete covered by earlier migrations adds no pages to this
+                                // deficit; keep it in actions for failure fallback, not the batch.
+                                if (builder.covers(*candidate.release)) { continue; }
+                                break;
                             }
+                            if (!candidate.host_victims.empty()) { break; }
+                            if (!builder.append(*candidate.demotion)) { break; }
+                            ++components;
+                            released += useful(candidate.demotion->released, shortage);
                         }
-                        // A combined reservation may fail without changing any replica.
-                        // The original first action remains the next legal choice.
+                        if (components > 1) {
+                            if (const auto batch = builder.finish()) {
+                                auto facts =
+                                    action_facts(program, batch->sources, cursor, evaluation);
+                                if (admits(program, batch->sources, facts, cursor.admission, cursor,
+                                           evaluation, true) &&
+                                    program.start_demote(*batch)) {
+                                    return program.has_context_transaction()
+                                               ? ReclaimProgress::Transferring
+                                               : ReclaimProgress::Changed;
+                                }
+                            }
+                            // A combined reservation may fail without changing any replica.
+                            // The original first action remains the next legal choice.
+                        }
                     }
+                    const auto& plan       = *action.demotion;
+                    auto protected_sources = std::vector<Handle>(excluded.begin(), excluded.end());
+                    protected_sources.insert(protected_sources.end(), plan.sources.begin(),
+                                             plan.sources.end());
+                    // A search that needs more pricing than it did above saw a changed cache, and
+                    // its answer is treated like a changed one: this action is skipped.
+                    evaluation.work_limit =
+                        bounded ? evaluation.work + action.search_work : UINT64_MAX;
+                    const auto current = demotion_host_victims(
+                        program, plan, excluded, *action.preservation, cursor, evaluation);
+                    evaluation.work_limit = UINT64_MAX;
+                    if (!current || *current != action.host_victims) { continue; }
+                    commit_release(program, action.host_victims, cursor, action.rank.loss);
+                    if (program.start_demote(plan)) {
+                        return program.has_context_transaction() ? ReclaimProgress::Transferring
+                                                                 : ReclaimProgress::Changed;
+                    }
+                    if (!action.host_victims.empty()) { return ReclaimProgress::Changed; }
+                    // The Host destination can fail on allocation geometry although the byte
+                    // quote fit. Superseded Host history goes before a live source is deleted;
+                    // the demotion is quoted again on the next pass.
+                    // Reached only when the quote needed no victims, so it saw a run that fits: the
+                    // state-run pricing (`needs_state_run`) never applies here.
+                    if (release_superseded_host(program, plan.host_bytes, protected_sources,
+                                                cursor)) {
+                        return ReclaimProgress::Changed;
+                    }
+                    continue;
                 }
-                const auto& plan       = *action.demotion;
-                auto protected_sources = std::vector<Handle>(excluded.begin(), excluded.end());
-                protected_sources.insert(protected_sources.end(), plan.sources.begin(),
-                                         plan.sources.end());
-                const auto current = demotion_host_victims(program, plan, excluded,
-                                                           *action.preservation, cursor, evaluation);
-                if (!current || *current != action.host_victims) { continue; }
-                commit_release(program, action.host_victims, cursor, action.rank.loss);
-                if (program.start_demote(plan)) {
-                    return program.has_context_transaction() ? ReclaimProgress::Transferring
-                                                             : ReclaimProgress::Changed;
-                }
-                if (!action.host_victims.empty()) { return ReclaimProgress::Changed; }
-                // The Host destination can fail on allocation geometry although the byte
-                // quote fit. Superseded Host history goes before a live source is deleted;
-                // the demotion is quoted again on the next pass.
-                // Reached only when the quote needed no victims, so it saw a run that fits: the
-                // state-run pricing (`needs_state_run`) never applies here.
-                if (release_superseded_host(program, plan.host_bytes, protected_sources, cursor)) {
-                    return ReclaimProgress::Changed;
-                }
-                continue;
+                // Native quoted every holder required for this actual physical release.
+                commit_release(program, action.release->sources, cursor, action.rank.loss);
+                return ReclaimProgress::Changed;
             }
-            // Native quoted every holder required for this actual physical release.
-            commit_release(program, action.release->sources, cursor, action.rank.loss);
-            return ReclaimProgress::Changed;
+            if (!evaluation.exhausted) { break; }
         }
         return ReclaimProgress::Blocked;
     }
@@ -899,7 +959,7 @@ public:
             if (summary.role == CheckpointRole::SharedPrefix) {
                 throw std::logic_error("a restored continuation carried a public point");
             }
-            owner.points.push_back({handle, summary.role});
+            owner.points.push_back({handle, summary.role, unproven_turnovers_});
             index_.insert(program, handle, summary.frontier);
         }
         prune(program);
@@ -930,7 +990,7 @@ public:
             return false;
         }
         shared_.push_back({.handle = handle, .ordinal = ++ordinal_, .priority = {},
-                           .retained_at = ++clock_});
+                           .retained_at = ++clock_, .since = unproven_turnovers_});
         index_.insert(program, handle, program.checkpoint_metadata(handle).frontier);
         return true;
     }
@@ -1087,6 +1147,8 @@ private:
     struct Point {
         Handle handle;
         CheckpointRole role;
+        // unproven_turnovers_ when this point entered the cache unproven (unproven_claim).
+        std::uint64_t since = 0;
     };
 
     struct Owner {
@@ -1220,6 +1282,7 @@ private:
         CacheRetentionPriority priority;
         std::uint64_t retained_at;
         bool pinned = false;
+        std::uint64_t since = 0; // as Point::since
     };
 
     static bool contains(std::span<const Handle> handles, Handle handle) {
@@ -1295,14 +1358,20 @@ private:
     void replace_points(Program& program, Owner& owner, std::span<const Handle> carried) {
         std::vector<Handle> old;
         for (const auto& point : owner.points) { old.push_back(point.handle); }
+        // Carrying a point is not a use: a point the cache already holds keeps its age.
+        std::vector<std::optional<std::uint64_t>> carried_since;
+        carried_since.reserve(carried.size());
+        for (const auto handle : carried) { carried_since.push_back(recorded_since(handle)); }
         owner.points.clear();
-        for (const auto handle : carried) {
+        for (std::size_t i = 0; i < carried.size(); ++i) {
+            const auto handle = carried[i];
             if (!program.valid_checkpoint(handle)) { continue; }
             const auto summary = program.checkpoint_metadata(handle);
             if (summary.role == CheckpointRole::SharedPrefix) {
                 throw std::logic_error("Native carried a public point as a private continuation");
             }
-            owner.points.push_back({handle, summary.role});
+            owner.points.push_back(
+                {handle, summary.role, carried_since[i].value_or(unproven_turnovers_)});
             index_.insert(program, handle, summary.frontier);
         }
         for (const auto handle : old) { release_unreferenced(program, handle); }
@@ -1461,12 +1530,36 @@ private:
         std::optional<ActionFacts> facts;
     };
 
+    // Recovery loss of releasing a set from an evaluation's retained checkpoints (action_loss).
+    // The second span names further checkpoints that are gone but not counted as lost.
+    using PreparedLoss = PreparedRecoveryLoss<Handle>;
+
+    struct GainFrontiers {
+        const Base* base       = nullptr;
+        std::uint32_t frontier = 0;
+        std::vector<std::pair<std::uint32_t, Handle>> deepest_first;
+    };
+
     // These facts live only until this synchronous evaluation mutates resources or yields.
     // The fixed victim cursor may outlive them; newly published points still count as fallback.
     struct Evaluation {
         const NativeReclaimPlan* native = nullptr;
         std::optional<std::vector<Handle>> retained;
         std::deque<CandidateMemo> candidates; // stable references while the deque grows
+        // Candidate unions the Host victim search has priced so far in this reclaim step. Each
+        // costs time linear in the checkpoint count on the Engine thread, so the step bounds the
+        // total (kMaxReclaimPricingWork).
+        std::uint64_t work = 0;
+        // A search that reaches this much work stops, reports no victims and sets `exhausted`
+        // (host_victims_in_order).
+        std::uint64_t work_limit = UINT64_MAX;
+        bool exhausted           = false;
+        // Per capture admission: each retained checkpoint's recovery frontier, deepest first
+        // (base_recovery_gain). An evaluation sees at most a couple of admissions.
+        std::vector<GainFrontiers> gain_frontiers;
+        // The retained set's recovery-loss table (retained_loss).
+        PreparedLoss prepared_loss;
+        bool prepared_loss_tried = false;
     };
 
     // Each entry holds a copy of its source set, and the greedy loop offers a new union for every
@@ -1475,6 +1568,20 @@ private:
     static constexpr std::size_t kMaxCandidateMemos = 1024;
     // Opening picks a blocked placement search retries from (see host_victims_in_order).
     static constexpr std::size_t kMaxOpeningRetries = 4;
+    // Candidate unions one reclaim step prices across all its demotion plans. Every plan runs its
+    // own Host victim search, and a search over N checkpoints prices up to N unions per round for
+    // up to N rounds, each costing O(N): with a full Host tier of a few hundred checkpoints and
+    // dozens of plans one step took seconds, and an admission that needed several steps held every
+    // resident lane still for minutes (decode at 0 tok/s, GPU idle). Once a step has priced this
+    // many unions and has an action to take, the remaining plans are left for the next step, which
+    // plans afresh against the cache this step changed; with no action yet, pricing goes on to four
+    // times the cap before giving up on demotions (releases are still offered). The budget is
+    // checked at every union a search prices, not only between plans: one search over many small
+    // Host entries can need a round per victim and price tens of thousands of unions by itself.
+    // The cut is deterministic (a count, not a clock) and loses no data: an unpriced plan is
+    // simply not chosen this step. It never costs progress either: a step whose bounded pricing
+    // finds nothing it can do prices again without the budget (see reclaim).
+    static constexpr std::uint64_t kMaxReclaimPricingWork = 1024;
 
     [[nodiscard]] static CandidateMemo* candidate_memo(Evaluation& evaluation,
                                                        std::span<const Handle> sources) {
@@ -1521,15 +1628,40 @@ private:
     [[nodiscard]] std::uint64_t action_loss(Program& program, std::span<const Handle> sources,
                                             ActionFacts& facts, Evaluation& evaluation) const {
         if (!facts.loss) {
-            facts.loss = sources.empty()
-                             ? 0
-                             : stored_loss(sources,
-                                           recovery_loss(program, sources,
-                                                         action_survivors(program, sources, facts,
-                                                                          evaluation),
-                                                         evaluation));
+            if (sources.empty()) {
+                facts.loss = 0;
+            } else if (const auto* prepared = retained_loss(program, evaluation)) {
+                // The survivors here are the retained set less `sources`, which is what the
+                // prepared table answers without rebuilding and sorting the set per candidate.
+                facts.loss = stored_loss(sources, (*prepared)(sources, {}));
+            } else {
+                facts.loss = stored_loss(
+                    sources, recovery_loss(program, sources,
+                                           action_survivors(program, sources, facts, evaluation),
+                                           evaluation));
+            }
         }
         return *facts.loss;
+    }
+
+    // The recovery loss of releasing a set from the retained checkpoints, prepared once per
+    // evaluation when the Program (or its Native plan) can prepare one; nullptr otherwise, and
+    // when the tests turn the memo off to compare the answers.
+    [[nodiscard]] const PreparedLoss* retained_loss(Program& program,
+                                                    Evaluation& evaluation) const {
+        if (!candidate_memo_) { return nullptr; }
+        if (!evaluation.prepared_loss_tried) {
+            evaluation.prepared_loss_tried = true;
+            const auto all                 = retained(program, evaluation);
+            if (evaluation.native) {
+                if constexpr (requires { evaluation.native->prepare_recovery_loss(all); }) {
+                    evaluation.prepared_loss = evaluation.native->prepare_recovery_loss(all);
+                }
+            } else if constexpr (requires { program.prepare_checkpoint_recovery_loss(all); }) {
+                evaluation.prepared_loss = program.prepare_checkpoint_recovery_loss(all);
+            }
+        }
+        return evaluation.prepared_loss ? &evaluation.prepared_loss : nullptr;
     }
 
     // The store's image size when every catalog holder of every source is a continuation or
@@ -1768,9 +1900,211 @@ private:
             return false;
         }
         if (admission->demand.reused) { return true; }
+        // The tests turn the memo off to check that the answers are the same either way.
+        const auto gone = preserving ? std::span<const Handle>{} : removed;
+        if (admission->base && candidate_memo_) {
+            return base_recovery_gain(program, *admission, gone, evaluation) > loss;
+        }
+        // A preservation (a checkpoint moving tiers): what keeping it saves is its own loss
+        // against the survivors of this release, which the prepared table answers directly.
+        if (!admission->base && admission->checkpoint &&
+            program.valid_checkpoint(*admission->checkpoint)) {
+            if (const auto* prepared = retained_loss(program, evaluation)) {
+                auto sources = admission->sources;
+                if (sources.empty()) { sources.push_back(*admission->checkpoint); }
+                return (*prepared)(sources, gone) > loss;
+            }
+        }
         const auto kept = preserving ? retained(program, evaluation)
                                      : action_survivors(program, removed, facts, evaluation);
         return recovery_gain(program, *admission, kept, evaluation) > loss;
+    }
+
+    // When the cache's newest holder of `handle` took it in unproven (Point::since); nullopt
+    // when no owner or shared entry holds it.
+    [[nodiscard]] std::optional<std::uint64_t> recorded_since(Handle handle) const {
+        std::optional<std::uint64_t> since;
+        const auto include = [&](std::uint64_t value) {
+            since = since ? std::max(*since, value) : value;
+        };
+        for (const auto& owner : owners_) {
+            for (const auto& point : owner.points) {
+                if (point.handle == handle) { include(point.since); }
+            }
+        }
+        for (const auto& shared : shared_) {
+            if (shared.handle == handle) { include(shared.since); }
+        }
+        return since;
+    }
+
+    // The unproven pool: distinct checkpoints no repeat demand protects. A reused owner's
+    // protection covers its points up to the position it was actually adopted at
+    // (proven_frontier); a newer point past it is as unproven as a one-off (action_priority
+    // treats it the same way when an earlier point survives to cover the proof; when none
+    // does, counting it here only makes the pool larger and the ageing slower).
+    [[nodiscard]] std::size_t unproven_pool_size(const Program& program) const {
+        std::vector<Handle> unproven, proven;
+        const auto add = [&](Handle handle, bool reused) {
+            auto& into = reused ? proven : unproven;
+            if (!contains(into, handle)) { into.push_back(handle); }
+        };
+        for (const auto& owner : owners_) {
+            for (const auto& point : owner.points) {
+                const bool covered =
+                    owner.priority.reused && program.valid_checkpoint(point.handle) &&
+                    program.checkpoint_metadata(point.handle).frontier <= owner.proven_frontier;
+                add(point.handle, covered);
+            }
+        }
+        // A pinned prefix is never released, so it never turns over and is not in the pool.
+        for (const auto& shared : shared_) {
+            if (!shared.pinned) { add(shared.handle, shared.priority.reused); }
+        }
+        return static_cast<std::size_t>(std::count_if(
+            unproven.begin(), unproven.end(), [&](Handle h) { return !contains(proven, h); }));
+    }
+
+    // How many turnovers of the unproven pool halve an unproven entry's claim to its place
+    // (unproven_claim).
+    static constexpr std::uint64_t kUnprovenClaimHalvingTurnovers = 32;
+
+    // What an unproven entry's place is worth to it against an unproven write: the tokens its
+    // release would cost (`loss`), halved for every kUnprovenClaimHalvingTurnovers turnovers of
+    // the unproven pool it has sat through unused. Each unproven write advances the clock by
+    // 1/pool of a turnover, the pool as it was at that write (begin_reclaim).
+    //
+    // Without it, a write had to outweigh the entry it displaces: a tier filled early by long
+    // one-off prompts then refused every later, shorter one-off for good, and the tier held
+    // whatever arrived first however stale. With it, a fresh entry keeps its full claim (so a
+    // stream of one-off prompts does not pay a Host write per request), and an old one is
+    // eventually replaced by anything at least half as valuable, oldest first. A long, costly
+    // prompt keeps its place proportionally longer than a short one. Proven (reused) history
+    // is not in this pool.
+    [[nodiscard]] std::uint64_t unproven_claim(std::span<const Handle> sources,
+                                               std::uint64_t loss) const {
+        std::uint64_t since = 0;
+        for (const auto handle : sources) {
+            since = std::max(since, recorded_since(handle).value_or(0));
+        }
+        const auto age      = unproven_turnovers_ > since ? unproven_turnovers_ - since : 0;
+        const auto period   = kTurnoverUnit * kUnprovenClaimHalvingTurnovers;
+        const auto halvings = age / period;
+        return halvings >= 64 ? 0 : loss >> halvings;
+    }
+
+    // The victims of an unproven optional write: one release action, from unproven history,
+    // whose claim (unproven_claim) is below the write's gain. Superseded history goes first,
+    // then the weakest claim, then reclaim order; history a waiting request holds goes last.
+    // An empty list when no release is needed, nullopt when the write is refused, and no
+    // answer at all (std::nullopt of the outer optional) when no single action it may take
+    // frees enough: the caller's combination search then decides as before. Cost: one pricing
+    // per action, each against the evaluation's prepared tables, and one byte check per chosen
+    // action.
+    [[nodiscard]] std::optional<std::optional<std::vector<Handle>>>
+    unproven_write_victims(Program& program, const auto& actions, std::size_t required,
+                           const Admission& admission, const ReclaimCursor& cursor,
+                           Evaluation& evaluation) const {
+        bool sufficient = false;
+        for (const auto& action : actions) {
+            if (action.released.host_bytes >= required) {
+                sufficient = true;
+                break;
+            }
+        }
+        if (!sufficient) { return std::nullopt; }
+        const auto gain  = base_recovery_gain(program, admission, {}, evaluation);
+        const auto claim = gain > cursor.sacrificed ? gain - cursor.sacrificed : 0;
+        struct Choice {
+            std::size_t action;
+            bool superseded;
+            std::uint64_t waiting;
+            std::uint64_t value;
+            std::size_t order;
+        };
+        // The actions this write may take: unproven history it may revoke. When none of them
+        // frees enough alone (only proven or protected history does), a combination might, so
+        // the caller's search decides.
+        struct Eligible {
+            std::size_t action;
+            ActionFacts facts;
+        };
+        std::vector<Eligible> eligible;
+        bool alone = false;
+        for (std::size_t i = 0; i < actions.size(); ++i) {
+            const auto& sources = actions[i].sources;
+            if (!may_revoke(sources, cursor.rights)) { continue; }
+            auto facts = action_facts(program, sources, cursor, evaluation);
+            if (facts.priority.reused) { continue; } // proven history: never for an unproven write
+            alone = alone || actions[i].released.host_bytes >= required;
+            eligible.push_back({i, std::move(facts)});
+        }
+        if (!alone) { return std::nullopt; }
+        std::vector<Choice> choices;
+        for (auto& [i, facts] : eligible) {
+            const auto& sources = actions[i].sources;
+            if (actions[i].released.host_bytes < required) { continue; }
+            const auto value =
+                facts.superseded
+                    ? 0
+                    : unproven_claim(sources, action_loss(program, sources, facts, evaluation));
+            if (value >= claim) { continue; }
+            choices.push_back({i, facts.superseded, waiting_ticket(sources), value, facts.order});
+        }
+        std::sort(choices.begin(), choices.end(), [](const Choice& a, const Choice& b) {
+            if (bool(a.waiting) != bool(b.waiting)) { return !a.waiting; }
+            if (a.superseded != b.superseded) { return a.superseded; }
+            if (a.value != b.value) { return a.value < b.value; }
+            return a.order < b.order;
+        });
+        // The plan's quote says what an action frees; the Program confirms the chosen one.
+        constexpr std::size_t kChecked = 4;
+        for (std::size_t i = 0; i < choices.size() && i < kChecked; ++i) {
+            const auto& sources = actions[choices[i].action].sources;
+            if (program.host_bytes_released(sources) >= required) {
+                return std::optional<std::vector<Handle>>(
+                    std::vector<Handle>(sources.begin(), sources.end()));
+            }
+        }
+        using Refused = std::optional<std::vector<Handle>>;
+        return std::optional<Refused>(Refused{}); // refused
+    }
+
+    // recovery_gain of a capture (an admission with a base) against the retained checkpoints less
+    // `removed`, which is what every candidate the victim search prices asks. Each retained
+    // checkpoint's recovery frontier for the capture does not depend on the candidate, so it is
+    // asked of the Program once per evaluation and kept deepest first: a candidate then costs a
+    // scan past its own few sources, not one Program call per retained checkpoint. Pricing every
+    // candidate against every survivor made a capture into a full Host tier cost about 2N^2 calls
+    // (135,461 at 260 checkpoints), several times per request (test_one_shot_capture_...).
+    [[nodiscard]] std::uint64_t base_recovery_gain(Program& program, const Admission& admission,
+                                                   std::span<const Handle> removed,
+                                                   Evaluation& evaluation) const {
+        auto found = std::find_if(evaluation.gain_frontiers.begin(),
+                                  evaluation.gain_frontiers.end(), [&](const auto& entry) {
+                                      return entry.base == admission.base &&
+                                             entry.frontier == admission.frontier;
+                                  });
+        if (found == evaluation.gain_frontiers.end()) {
+            GainFrontiers entry{.base = admission.base, .frontier = admission.frontier};
+            for (const auto handle : retained(program, evaluation)) {
+                const auto depth = program.checkpoint_recovery_frontier(handle, *admission.base,
+                                                                        admission.frontier);
+                if (depth) { entry.deepest_first.push_back({depth, handle}); }
+            }
+            std::stable_sort(entry.deepest_first.begin(), entry.deepest_first.end(),
+                             [](const auto& a, const auto& b) { return a.first > b.first; });
+            evaluation.gain_frontiers.push_back(std::move(entry));
+            found = std::prev(evaluation.gain_frontiers.end());
+        }
+        std::uint32_t fallback = 0;
+        for (const auto& [depth, handle] : found->deepest_first) {
+            if (!contains(removed, handle)) {
+                fallback = depth;
+                break;
+            }
+        }
+        return admission.frontier - fallback;
     }
 
     void commit_release(Program& program, std::span<const Handle> handles, ReclaimCursor& cursor,
@@ -1891,6 +2225,16 @@ private:
             placing = unit != 0 && !bytes_are_shortage;
         }
         if (placing) { state_run = false; }
+        // An optional write that no second request has proven (the end of a one-off prompt, say)
+        // takes one unproven entry's place or nothing, decided without the combination search.
+        if (admission && admission->base && !admission->demand.reused && !placing &&
+            !state_run && later_snapshots.empty() &&
+            (!cursor.admission || !cursor.admission->demand.reused)) {
+            if (auto decided = unproven_write_victims(program, actions, required, *admission,
+                                                      cursor, evaluation)) {
+                return *decided;
+            }
+        }
         const auto placed = [&](std::span<const Handle> set) {
             if constexpr (requires { program.host_free_runs_after_release(set); }) {
                 return host_places(program.host_free_runs_after_release(set), bytes, unit,
@@ -1920,6 +2264,12 @@ private:
                     for (const auto handle : remaining[i].sources) {
                         if (!contains(combined, handle)) { combined.push_back(handle); }
                     }
+                    // The caller's pricing budget is spent: this search is abandoned (see reclaim).
+                    if (evaluation.work >= evaluation.work_limit) {
+                        evaluation.exhausted = true;
+                        return std::nullopt;
+                    }
+                    ++evaluation.work;
                     // The same candidate comes up for every plan of one reclaim: what it frees and its
                     // facts are computed once per evaluation. Only the cheap facts stay cached (the
                     // survivor list is rebuilt per use), so the cache does not grow with the square of
@@ -2060,21 +2410,26 @@ private:
             std::uint64_t ordinal;
             std::vector<Handle> handles;
             std::optional<std::array<std::uint64_t, 4>> footprint;
+            std::vector<std::uint64_t*> since; // restarted when the entry loses protection
         };
 
         std::vector<ProtectedEntry> entries;
         for (auto& owner : owners_) {
             if (!owner.priority.reused) { continue; }
             std::vector<Handle> handles;
+            std::vector<std::uint64_t*> since;
             handles.reserve(owner.points.size());
-            for (const auto& point : owner.points) { handles.push_back(point.handle); }
-            entries.push_back(
-                {&owner.priority, &owner.retained_at, owner.token, std::move(handles)});
+            for (auto& point : owner.points) {
+                handles.push_back(point.handle);
+                since.push_back(&point.since);
+            }
+            entries.push_back({&owner.priority, &owner.retained_at, owner.token, std::move(handles),
+                               std::nullopt, std::move(since)});
         }
         for (auto& shared : shared_) {
             if (shared.priority.reused && !shared.pinned) {
-                entries.push_back(
-                    {&shared.priority, &shared.retained_at, shared.ordinal, {shared.handle}});
+                entries.push_back({&shared.priority, &shared.retained_at, shared.ordinal,
+                                   {shared.handle}, std::nullopt, {&shared.since}});
             }
         }
         if (entries.empty()) { return; }
@@ -2124,6 +2479,8 @@ private:
             if (!demote) { return; }
             demote->priority->reused = false;
             *demote->retained_at     = ++clock_;
+            // It re-enters the unproven pool as new: its claim fades from now (unproven_claim).
+            for (auto* since : demote->since) { *since = unproven_turnovers_; }
         }
     }
 
@@ -2132,6 +2489,10 @@ private:
     Durability durability_;
     PrefixIndex<Model> index_;
     bool candidate_memo_ = true;
+    std::uint64_t pricing_work_cap_ = kMaxReclaimPricingWork;
+    // Optional writes of unproven checkpoints decided so far (begin_reclaim): the clock an
+    // unproven entry ages by (unproven_claim).
+    std::uint64_t unproven_turnovers_ = 0;
     std::vector<Owner> owners_;
     std::vector<Shared> shared_;
     std::vector<WaitingSource> waiting_;

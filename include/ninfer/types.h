@@ -638,7 +638,7 @@ struct LoraSource {
 };
 
 // Qwen3.8-Flash-Next (Qwen4ExpForCausalLM) only; a dense model refuses any of these that is set
-// (runtime::validate_flash_next_options_unused) rather than ignoring it.
+// (runtime::validate_flash_next_options_unused) rather than ignoring it, except hot_embedding_rows.
 struct FlashNextOptions {
     // DeepSeek-V4.1-Flash only (--engram-dir): the folder `python3 -m tools.convert.dsv4_engram_volume` wrote (the
     // Engram volume, the token map and engram.json). Empty falls back to NINFER_DSV4_ENGRAM_DIR, then to no Engram
@@ -711,10 +711,12 @@ struct FlashNextOptions {
     // relative to a plain round, and a measurement mode that always drafts --draft-tokens.
     double mtp_width_cost = 0.38;
     bool mtp_fixed_drafts = false;
-    // Keep MTP speculation on for constrained requests (JSON schema, grammar, tool calls) with one
-    // grammar mask per verified position, as the Qwen3.5 path does (--mtp-constrained; needs
-    // --spec mtp). Off: a constrained request decodes plain rounds.
-    bool mtp_constrained = false;
+    // MTP speculation for constrained requests (JSON schema, grammar, and every request that
+    // offers tools, whose whole output follows the tool-call grammar), with one grammar mask per
+    // verified position, as the Qwen3.5 path does. Unset: on whenever --spec mtp is.
+    // --mtp-constrained sets it (and needs --spec mtp); --no-mtp-constrained turns it off, so a
+    // constrained request decodes plain rounds.
+    std::optional<bool> mtp_constrained;
     // Basalt's joint-acceptance draft length (--mtp-joint-acceptance; needs --spec mtp): each round
     // drafts --draft-tokens and verifies the longest prefix whose estimated chance of being accepted
     // whole, from each draft's probability, stays above a per-request adaptive threshold. Off: the
@@ -726,12 +728,14 @@ struct FlashNextOptions {
     // same; a round pays a host sync per extra step instead of always running --draft-tokens steps.
     // Off: every round drafts --draft-tokens in one graph.
     bool mtp_staged_drafts = false;
-    // The MTP drafter's reduced draft vocabulary (--mtp-draft-vocab PATH|auto|off; Flash-Next with
-    // --spec mtp): a file of int32 token ids. The drafter scores only those rows of the output head
-    // and proposes only those tokens; verification is unchanged, so output is the same token for
-    // token, though acceptance drops where the list is thin (French: about -14% tok/s on a V100).
-    // "auto" (the default) reads <artifact>.draft-vocab when it exists, on a Tesla V100 (sm_70)
-    // only; a path reads that file on any card; "off" keeps the full head.
+    // The MTP drafter's reduced draft vocabulary (--mtp-draft-vocab PATH|auto|tokenizer|off;
+    // Flash-Next with --spec mtp). The drafter scores only the listed rows of the output head and
+    // proposes only those tokens; verification is unchanged, so output is the same token for token,
+    // though acceptance drops where the list is thin. "tokenizer" derives the list from the
+    // artifact's tokenizer (models::qwen4_exp::tokenizer_draft_vocab: every id below 65,536, the CJK
+    // ids below 120,000 and the added tokens) on any card; "auto" (the default) means "tokenizer" on
+    // a Tesla V100 (sm_70) and "off" elsewhere; a path reads that file of int32 token ids on any card
+    // (startup fails when it does not load); "off" keeps the full head.
     std::string mtp_draft_vocab = "auto";
     // Batches a genuine draft-and-verify across every eligible row when two or more lanes decode
     // together (--mtp-rows-verify; needs --mtp-joint-acceptance), instead of always falling back to
@@ -751,9 +755,9 @@ struct FlashNextOptions {
     bool shared_expert_stream = false;
     // Keep only the token embedding's first N rows (the lowest ids, the most frequent tokens) in VRAM
     // (--hot-embedding-rows N; Basalt keeps 8192): the whole table moves to the pinned host block,
-    // the GPU reads the other rows from it over PCIe, and the device memory saved (about 311 MiB at
-    // 8192) goes to the expert cache. The same embedding values, bit for bit. 0: the table stays in
-    // VRAM. At most the vocabulary.
+    // the GPU reads the other rows over PCIe; the VRAM saved (Flash-Next ~311 MiB at 8192) goes to
+    // the expert cache, on Qwen3.8-27B (Q4 table, one GPU; ~600 MiB) to the KV cache. The same
+    // embedding values, bit for bit. 0: the table stays in VRAM. At most the vocabulary.
     std::uint32_t hot_embedding_rows = 0;
     // Read the GatedDeltaNet's 16 key heads for its 48 value heads in place, through the GGUF's tiled
     // head map (value head h reads key head h % 16), instead of copying them to one key head per value
@@ -887,6 +891,15 @@ struct ModelSuspendOptions {
 inline constexpr bool kPrefillCublasDefault = true;
 #else
 inline constexpr bool kPrefillCublasDefault = false;
+#endif
+
+// Whether EngineOptions::verify_a8 starts on: the int8-activation dp4a streaming GEMV exists only
+// in sm_70 builds (ops/linear/common/stream_dp4a.cuh), where it keeps speculative verify widths at
+// the cost of the weight stream; the setting is inert elsewhere.
+#if defined(NINFER_SM70)
+inline constexpr bool kVerifyA8Default = true;
+#else
+inline constexpr bool kVerifyA8Default = false;
 #endif
 
 struct EngineOptions {
@@ -1023,6 +1036,13 @@ struct EngineOptions {
     // Integer-activation MLP gate_up at decode and verify widths. Measured 4-6% off that Op from
     // sixteen columns up; see docs/maintainer/quality-trade-experiments.md.
     bool mlp_a8_decode                     = false;
+    // sm_70 (V100) only, Qwen3.5-family models: Q4/Q5/Q6 linears at 1-8 tokens (decode, MTP and
+    // DFlash verify, the LM head) round their activations to int8 per 32 values (absmax / 127) and
+    // run dp4a, so a verify round costs about the weight stream at any width. Lossy at the noise
+    // floor: on Qwen3.8-27B, KLD 7.2e-4 against the FP32 decode path and 98.9-99.2% same top-1
+    // (docs/tesla-v100.md). A token's linear sums are the same at every width. Off returns these
+    // calls to the FP32 SIMT kernels.
+    bool verify_a8                         = kVerifyA8Default;
     // Integer-activation routes at full prefill tiles, on by default where a route is registered.
     // Clearing it returns prefill to the A16 routes, which is the only way to measure what the
     // integer routes are worth on a whole request rather than per Op.
@@ -2451,6 +2471,11 @@ struct LoadSummary {
     std::vector<std::string> warnings;
     // Choices made at load the operator may want to see (Inkling-2's prefill chunk, say), logged as information.
     std::vector<std::string> notes;
+    // The configured context store's directory when the store is off for this run (Qwen3.8-Flash-Next: the
+    // RAM ledger could not spare the context cache it restores into; `warnings` says why). Empty otherwise.
+    std::string context_store_off_for_run;
+    // Why, in a few words (the same cause the warning names), for the startup context store line.
+    std::string context_store_off_reason;
     double load_seconds                = 0.0;
     double upload_seconds              = 0.0;
     std::uint64_t artifact_bytes_read  = 0;

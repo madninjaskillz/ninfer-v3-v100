@@ -7,6 +7,7 @@ rem   run.bat [model] [profile]     (double-click it and it asks for the model)
 rem
 rem   model             profiles
 rem   qwen38-27b        tuned (default), int8, c8   <- recommended
+rem   qwen38-27b-qad    tuned (default)      <- NVIDIA's NVFP4 QAD build: higher accuracy, slower (preview)
 rem   qwen36-35b-a3b    tuned (default)
 rem   qwen38-flash-next tuned (default)      <- Qwen3.8-Flash-Next from the IQ2_XS GGUF (preview)
 rem   qwen38-flash-next-iq3 tuned (default)  <- the same model from Unsloth's UD-IQ3_XXS GGUF (preview)
@@ -69,8 +70,19 @@ rem
 rem rk4v4 KV (Lloyd-Max 4-bit keys) is 31%% smaller than rk8v4 at the same decode speed, for +0.10%%
 rem perplexity over it. Measured on a desktop RTX 3090 (2026-10-02, 1.6 GiB held by the desktop), the
 rem DFlash2 set starts at 188,416 tokens with 721 MiB to spare and is refused at 196,608; its draft
-rem weights are why it stops short of 262,144. The mtp set starts at 262,144 with two
-rem lanes and about 1.2 GiB to spare. `none` is the mtp set without speculation.
+rem weights are why it stops short of 262,144. Re-measured 2026-11-26 with the desktop holding 1.5 GiB:
+rem 188,416 starts with 1.48-1.61 GiB free with the hot embedding rows below and fits to 182,272
+rem without them; 196,608 started once in two tries. The mtp set starts at 262,144 with two lanes and 1.90 GiB to spare. `none` is the mtp set without speculation.
+rem
+rem Every qwen38-27b profile but `none` (not qwen38-27b-qad: its embedding is Q8) keeps only the token embedding's first 8,192 rows in VRAM (hot-embedding-rows in
+rem the profile file): the rest of the table is read from pinned RAM, with the same output bit for bit
+rem and no measured speed change, and the 622 MiB freed goes to the KV cache. NINFER_HOT_EMBEDDING_ROWS=0
+rem keeps the whole table in VRAM; NINFER_EMBEDDING_Q4/Q6 turn it off (the server refuses the pair).
+rem
+rem SHARED POOL. NINFER_SPEC=mtp with NINFER_CONCURRENCY=3 or more caps each request at 131,072 tokens
+rem and sizes the lanes' shared KV pool to the card (--kv-capacity auto --device-state-slots 0), so
+rem several long agent sessions run at once instead of queueing behind a pool of one context. One and
+rem two lanes keep the pool of one context.
 rem The qwen3_8_27b.ninfer that download-model.bat fetches is the DFlash2 bundle and carries the
 rem MTP weights too, so one file serves both. It stores the embedding as Q4 and the head as Q6, so
 rem the --embedding-q4 and --lm-head-q6 load-time transcodes the upstream file needed are not passed.
@@ -124,6 +136,7 @@ rem           TEMPERATURE TOP_P TOP_K FREQUENCY_PENALTY SEED NGRAM_MIN_MATCH
 rem           MAX_REQUEST_MIB MEDIA_CACHE_MIB MEDIA_LIVE_MIB MEDIA_PREPROCESS_THREADS VISION_MAX_MERGED
 rem           RESPONSE_STORE_MAX_RECORDS RESPONSE_STORE_MAX_MIB CONTEXT_COST_PRESETS
 rem           PREFILL_STALL_BUDGET_MS YIELD_LONG_PREFILL_MS PREFILL_DECODE_SHARE PREFILL_LAYER_SLICES
+rem           HOT_EMBEDDING_ROWS (the qwen38-27b profiles keep 8192 of the token embedding's rows in VRAM; 0: all)
 rem           PROGRESS_ANCHOR_TOKENS SLEEP_IDLE_SECONDS SUSPEND_SNAPSHOT SUSPEND_WEIGHTS
 rem           CONTEXT_STORE_TTL_HOURS CONTEXT_STORE_IDLE_SECONDS CONTEXT_STORE_RESTORE_SECONDS
 rem           CONTEXT_STORE_FLUSH_SECONDS CONTEXT_STORE_PEER_POLL_MS CONTEXT_STORE_S3_ENDPOINT
@@ -138,7 +151,7 @@ rem   on^|off: CORS GREEDY NO_THINKING PRESERVE_THINKING TOLERANT_TOOL_CALLS NO_
 rem           NO_PREFIX_REUSE NO_PREFILL_A8 NO_PREFILL_CUBLAS NO_PREFILL_CUBLAS_PROJECTIONS CONTEXT_STORE_COMPRESS
 rem           NO_EXIT_ON_ENGINE_FAILURE ADMISSION_FIT_CHECK PROGRESS_ANCHORS_SHARED MODEL_SUSPEND
 rem           NO_AUTO_RESUME LM_HEAD_Q4 LM_HEAD_Q6 EMBEDDING_Q4 EMBEDDING_Q6 NO_EXPERT_STATE LOSSY_PREFILL_SCOUT_A4
-rem           REQUEST_LOG_LOSSY_DETAIL
+rem           REQUEST_LOG_LOSSY_DETAIL NO_MTP_CONSTRAINED
 rem Not here: the repeatable --graft (see NINFER_GRAFTS, NINFER_GRAFT), --lora (see NINFER_LORA) and --context-store-peer, and router mode
 rem (--models-*). The S3 store reads its credentials from the environment
 rem (NINFER_S3_ACCESS_KEY_ID, NINFER_S3_SECRET_ACCESS_KEY), never from a flag.
@@ -193,6 +206,11 @@ if /i "%MODEL_KEY%"=="qwen38-27b" (
   set "GRAFT_FILE=godmode_q38_trained.bin"
   goto :model_known
 )
+if /i "%MODEL_KEY%"=="qwen38-27b-qad" (
+  set "ARTIFACT=qwen3_8_27b_nvfp4_qad.ninfer"
+  set "TITLE=Qwen3.8-27B (NVIDIA NVFP4 QAD)"
+  goto :model_known
+)
 if /i "%MODEL_KEY%"=="qwen36-35b-a3b" (
   set "ARTIFACT=qwen3_6_35b_a3b.ninfer"
   set "TITLE=Qwen3.6-35B-A3B"
@@ -220,9 +238,12 @@ echo   1  Qwen3.8-27B  (recommended)
 echo   2  Qwen3.6-35B-A3B
 echo   3  Qwen3.8-Flash-Next  (preview: one request at a time, 32K context; NINFER_CONCURRENCY=2 for two)
 echo   4  Qwen3.8-Flash-Next, Unsloth UD-IQ3_XXS  (preview: better text quality, about half the speed, no images)
-choice /c 1234 /n /m "Choose 1, 2, 3 or 4: "
+echo   5  Qwen3.8-27B, NVIDIA NVFP4 QAD  (preview: closer to full precision, slower; not yet measured on the RTX 3090)
+choice /c 12345 /n /m "Choose 1-5: "
 if errorlevel 255 exit /b 2
-if errorlevel 4 (
+if errorlevel 5 (
+  set "MODEL_KEY=qwen38-27b-qad"
+) else if errorlevel 4 (
   set "MODEL_KEY=qwen38-flash-next-iq3"
 ) else if errorlevel 3 (
   set "MODEL_KEY=qwen38-flash-next"
@@ -305,6 +326,7 @@ set "REASONING_LOOP="
 set "LOOP_NOTE="
 set "FN_SAMPLING_ARGS="
 if /i "%MODEL_KEY%/%PROFILE%"=="qwen38-27b/tuned" goto :profile_27b_tuned
+if /i "%MODEL_KEY%/%PROFILE%"=="qwen38-27b-qad/tuned" goto :profile_27b_qad_tuned
 if /i "%MODEL_KEY%/%PROFILE%"=="qwen36-35b-a3b/tuned" goto :profile_35b_tuned
 if /i "%MODEL_KEY%/%PROFILE%"=="qwen38-flash-next/tuned" goto :profile_flash_next
 if /i "%MODEL_KEY%/%PROFILE%"=="qwen38-flash-next-iq3/tuned" goto :profile_flash_next
@@ -352,6 +374,23 @@ if not "%NINFER_CONTEXT%"=="" set "CONTEXT=%NINFER_CONTEXT%"
 if not "%NINFER_CONCURRENCY%"=="" set "CONCURRENCY=%NINFER_CONCURRENCY%"
 if not "%NINFER_KV_DTYPE%"=="" set "KV_DTYPE=%NINFER_KV_DTYPE%"
 if not "%NINFER_PREFILL_CHUNK%"=="" set "PREFILL_CHUNK=%NINFER_PREFILL_CHUNK%"
+rem SHARED POOL: MTP at three or more lanes serves several long sessions at once. A pool of one context
+rem runs only as many of them as fit it, so here each request is capped at 131,072 tokens and the pool
+rem is sized to the card (--kv-capacity auto, with no device state slots beyond the active ones): four
+rem agent sessions of 75-84K tokens all ran at once (docs\performance.md, "Shared KV pool"). It needs no
+rem context fit (the server refuses --fit-context with an automatic pool). NINFER_CONTEXT sets the
+rem per-request cap, NINFER_DEVICE_STATE_SLOTS the slots.
+set "KV_CAPACITY=%CONTEXT%"
+set "POOL_ARGS="
+set "SHARED_POOL=0"
+if /i "%SPEC%"=="mtp" if %CONCURRENCY% GEQ 3 set "SHARED_POOL=1"
+if "%SHARED_POOL%"=="0" goto :shared_pool_done
+if "%NINFER_CONTEXT%"=="" set "CONTEXT=131072"
+set "KV_CAPACITY=auto"
+set "POOL_ARGS= --device-state-slots 0"
+set "FIT=0"
+set "CONTEXT_WORD=context"
+:shared_pool_done
 rem N-gram copy drafting rides on DFlash2 and is on at one and two lanes: +42%% decode at one lane on
 rem agent traffic that writes back files it has read, +15%% batch throughput at two, where a lane
 rem without a copy is widened only as far as its own balance allows (about 3%% of its round time).
@@ -374,11 +413,57 @@ call :tuned_overrides
 if /i "%SPEC%"=="dflash2" set "SPEC_LABEL=DFlash2 K=%DRAFT_TOKENS% + draft head"
 if /i "%NGRAM%"=="on" set "SPEC_LABEL=%SPEC_LABEL% + n-gram copies"
 if /i "%SPEC%"=="mtp" set "SPEC_LABEL=MTP%DRAFT_TOKENS% + draft head, full context"
+if "%SHARED_POOL%"=="1" set "SPEC_LABEL=MTP%DRAFT_TOKENS% + draft head"
 if /i "%SPEC%"=="none" set "SPEC_LABEL=no speculation"
+set "PROFILE_ARGS=--max-concurrency %CONCURRENCY% --max-context %CONTEXT% --kv-capacity %KV_CAPACITY%%POOL_ARGS%%OVERRIDE_ARGS%%SPEC_ARGS%"
+set "LABEL=C%CONCURRENCY%  ^|  %CONTEXT_WORD% %CONTEXT%  ^|  %KV_DTYPE% KV  ^|  %SPEC_LABEL%"
+if "%SHARED_POOL%"=="1" set "LABEL=C%CONCURRENCY%  ^|  context %CONTEXT% per request, KV pool sized to the card  ^|  %KV_DTYPE% KV  ^|  %SPEC_LABEL%"
+set "PREFILL_NOTE=Prefill: cuBLAS route, chunk %PREFILL_CHUNK%"
+if /i "%SPEC%"=="dflash2" set "HINT=Need the full 262K context or a second lane? Set NINFER_SPEC=mtp: slower decode."
+goto :profile_tuned_common
+
+:profile_27b_qad_tuned
+rem NVIDIA's quantization-aware-distilled NVFP4/FP8 weights: closer to BF16, slower to decode. MTP3 is
+rem the default; since revision 2026-11-27 the artifact also carries the Q4/Q5 build's DFlash2 drafter
+rem (NINFER_SPEC=dflash2: faster on code and JSON, slower on prose). Overlay vision borrows its window
+rem from the speculative weights. Measured on the Tesla V100 only; not yet on the RTX 3090.
+set "SPEC=mtp"
+if not "%NINFER_SPEC%"=="" set "SPEC=%NINFER_SPEC%"
+if /i not "%SPEC%"=="mtp" if /i not "%SPEC%"=="dflash2" (
+  echo NINFER_SPEC must be mtp or dflash2 for qwen38-27b-qad, got %SPEC% 1>&2
+  exit /b 2
+)
+set "CONTEXT=262144"
+set "CONCURRENCY=2"
+set "PROFILE_FILE=%PROFILES_DIR%\qwen38-27b-qad-tuned-%SPEC%.json"
+call :read_profile || exit /b 1
+if not "%NINFER_DRAFT_TOKENS%"=="" set "DRAFT_TOKENS=%NINFER_DRAFT_TOKENS%"
+if not "%NINFER_CONTEXT%"=="" set "CONTEXT=%NINFER_CONTEXT%"
+if not "%NINFER_CONCURRENCY%"=="" set "CONCURRENCY=%NINFER_CONCURRENCY%"
+if not "%NINFER_KV_DTYPE%"=="" set "KV_DTYPE=%NINFER_KV_DTYPE%"
+if not "%NINFER_PREFILL_CHUNK%"=="" set "PREFILL_CHUNK=%NINFER_PREFILL_CHUNK%"
+rem As run.sh: n-gram copies ride on DFlash2, on at one and two lanes.
+set "NGRAM=off"
+if /i "%SPEC%"=="dflash2" if "%CONCURRENCY%"=="1" set "NGRAM=on"
+if /i "%SPEC%"=="dflash2" if "%CONCURRENCY%"=="2" set "NGRAM=on"
+if not "%NINFER_NGRAM%"=="" set "NGRAM=%NINFER_NGRAM%"
+if /i not "%NGRAM%"=="on" if /i not "%NGRAM%"=="off" (
+  echo NINFER_NGRAM must be on or off, got %NGRAM% 1>&2
+  exit /b 2
+)
+if /i "%NGRAM%"=="on" if /i not "%SPEC%"=="dflash2" (
+  echo NINFER_NGRAM=on needs NINFER_SPEC=dflash2 1>&2
+  exit /b 2
+)
+set "SPEC_ARGS="
+if /i "%NGRAM%"=="on" set "SPEC_ARGS= --ngram-draft-tokens 15"
+call :tuned_overrides
+if /i "%SPEC%"=="mtp" set "SPEC_LABEL=MTP%DRAFT_TOKENS% + draft head, full context"
+if /i "%SPEC%"=="dflash2" set "SPEC_LABEL=DFlash2 K=%DRAFT_TOKENS% + draft head"
+if /i "%NGRAM%"=="on" set "SPEC_LABEL=%SPEC_LABEL% + n-gram copies"
 set "PROFILE_ARGS=--max-concurrency %CONCURRENCY% --max-context %CONTEXT% --kv-capacity %CONTEXT%%OVERRIDE_ARGS%%SPEC_ARGS%"
 set "LABEL=C%CONCURRENCY%  ^|  %CONTEXT_WORD% %CONTEXT%  ^|  %KV_DTYPE% KV  ^|  %SPEC_LABEL%"
 set "PREFILL_NOTE=Prefill: cuBLAS route, chunk %PREFILL_CHUNK%"
-if /i "%SPEC%"=="dflash2" set "HINT=Need the full 262K context or a second lane? Set NINFER_SPEC=mtp: slower decode."
 goto :profile_tuned_common
 
 :profile_35b_tuned
@@ -737,6 +822,7 @@ call :pass_value PREFILL_STALL_BUDGET_MS --prefill-stall-budget-ms
 call :pass_value YIELD_LONG_PREFILL_MS --yield-long-prefill-ms
 call :pass_value PREFILL_DECODE_SHARE --prefill-decode-share
 call :pass_value PREFILL_LAYER_SLICES --prefill-layer-slices
+call :pass_value HOT_EMBEDDING_ROWS --hot-embedding-rows
 call :pass_value PROGRESS_ANCHOR_TOKENS --progress-anchor-tokens
 call :pass_value SLEEP_IDLE_SECONDS --sleep-idle-seconds
 call :pass_value SUSPEND_SNAPSHOT --suspend-snapshot
@@ -794,7 +880,25 @@ call :pass_switch EMBEDDING_Q6 --embedding-q6
 call :pass_switch NO_EXPERT_STATE --no-expert-state
 call :pass_switch LOSSY_PREFILL_SCOUT_A4 --lossy-prefill-scout-a4
 call :pass_switch REQUEST_LOG_LOSSY_DETAIL --request-log-lossy-detail
+call :pass_switch NO_MTP_CONSTRAINED --no-mtp-constrained
 if defined EXTRA_FAIL exit /b 2
+rem The qwen38-27b profiles keep only the token embedding's first 8,192 rows in VRAM (hot-embedding-rows in the
+rem profile file; NINFER_HOT_EMBEDDING_ROWS=0 keeps the whole table there). The server refuses it with a
+rem load-time embedding transcode or more than one device, so those turn it off unless the caller asked
+rem for both, which is refused here. Branches use goto so no value sits inside a parenthesised block.
+set "HOT_CONFLICT=0"
+if /i "%NINFER_EMBEDDING_Q4%"=="on" set "HOT_CONFLICT=1"
+if /i "%NINFER_EMBEDDING_Q6%"=="on" set "HOT_CONFLICT=1"
+if not "%NINFER_DEVICES%"=="" echo(%NINFER_DEVICES%| findstr /c:"," >nul && set "HOT_CONFLICT=1"
+if "%HOT_CONFLICT%"=="0" goto :hot_rows_done
+if "%NINFER_HOT_EMBEDDING_ROWS%"=="0" goto :hot_rows_done
+if not "%NINFER_HOT_EMBEDDING_ROWS%"=="" goto :hot_rows_refused
+set "EXTRA_ARGS=%EXTRA_ARGS% --hot-embedding-rows 0"
+goto :hot_rows_done
+:hot_rows_refused
+echo NINFER_HOT_EMBEDDING_ROWS cannot be combined with NINFER_EMBEDDING_Q4/Q6 or several NINFER_DEVICES; set it to 0 1>&2
+exit /b 2
+:hot_rows_done
 set "GRAFT_ARGS="
 if /i "%NINFER_GRAFTS%"=="off" goto :graft_done
 if "%GRAFT_FILE%"=="" goto :graft_done
@@ -898,6 +1002,11 @@ set "SERVER_LOG=%TEMP%\ninfer-run-%RANDOM%%RANDOM%.log"
 "%SERVER%" "%MODEL%" --host %HOST% --port %PORT% --config "%PROFILE_FILE%" %PROFILE_ARGS% %NGRAM_VOLUME_ARGS% %STORE_ARGS% %GRAFT_ARGS% %USER_GRAFT_ARGS% %LORA_ARGS% %CHAT_TEMPLATE_ARGS% %ALLOWED_HOST_ARGS% %EXTRA_ARGS% 2>&1 | powershell -NoProfile -Command "$input | ForEach-Object { $_; Add-Content -LiteralPath '%SERVER_LOG%' -Value $_ -Encoding Ascii }"
 findstr /c:"not enough free GPU memory" "%SERVER_LOG%" >nul 2>&1
 if not errorlevel 1 goto :memory_advice
+findstr /c:"requested Engine runtime reservation requires" "%SERVER_LOG%" >nul 2>&1
+if not errorlevel 1 goto :reservation_advice
+rem An automatic pool (the shared pool) that cannot fit one request's context: free GPU memory.
+findstr /c:"minimum Engine runtime reservation requires" "%SERVER_LOG%" >nul 2>&1
+if not errorlevel 1 goto :memory_advice
 if not "%HOST_RETRY%"=="1" goto :server_done
 if "%HOST_CONTEXT_MIB%"=="0" goto :server_done
 findstr /c:"cudaMallocHost failed" "%SERVER_LOG%" >nul 2>&1
@@ -917,6 +1026,20 @@ echo.
 echo %TITLE% could not start: the graphics card does not have enough free memory, even for a
 echo reduced context. Close other programs that use the GPU (games, video, other AI tools)
 echo and run this again. `nvidia-smi` lists what is using it.
+
+goto :server_done
+
+:reservation_advice
+rem A fixed context was demanded and the card could not hold it beside the weights. NINFER_CONTEXT and
+rem NINFER_FALLBACK=off each turn the fit off (see FIT above), so the advice names both rather than
+rem guessing which was set. Say what to change.
+echo.
+echo %TITLE% could not start: the context this run asked for does not fit the free graphics card memory
+echo next to the model at this concurrency. NINFER_CONTEXT and NINFER_FALLBACK=off each turn off the
+echo automatic fit. Any of these will work:
+echo   - remove NINFER_CONTEXT and NINFER_FALLBACK, so the server picks the largest context that fits and says which
+echo   - lower NINFER_CONCURRENCY (each lane reserves memory), or lower NINFER_CONTEXT
+echo   - close other programs that use the GPU; `nvidia-smi` lists what is using it.
 
 :server_done
 rem The pipe hides the server's own exit status, so report failure from what it logged.
@@ -984,6 +1107,7 @@ exit /b 2
 :usage
 echo usage: run.bat ^<model^> [profile]
 echo   qwen38-27b       tuned (default), int8, c8   (recommended)
+echo   qwen38-27b-qad   tuned (default)   (NVIDIA NVFP4 QAD: higher accuracy, slower; preview)
 echo   qwen36-35b-a3b   tuned (default)
 echo   qwen38-flash-next tuned (default)   (preview)
 echo   qwen38-flash-next-iq3 tuned (default)   (preview, Unsloth UD-IQ3_XXS)

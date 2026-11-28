@@ -18,11 +18,15 @@ tags:
 
 > **Maintained at [ashalliants/ninfer-3090](https://github.com/ashalliants/ninfer-3090)**: the engine, converter and release builds these artifacts are made and tested with. Releases, issues and updates live there, and a star helps others find it.
 
+![Qwen3.8-27B on one RTX 3090: ashalliants/ninfer-3090 against the best published figures, per workload](assets/rtx3090-qwen38-27b.svg)
+
 ![Qwen3.8-27B on one RTX 3090: llama.cpp against NInfer-3090, up to 2.1x the decode speed](assets/llamacpp-vs-ninfer-27b.svg)
 
 ![Qwen3.8-27B on one RTX 3090: this fork's artifact against upstream's, smaller, closer to full precision and faster](assets/qwen38-artifact-gains.svg)
 
 ![Qwen3.8-27B on one RTX 3090: prefill and agent-turn decode gains from NInfer-3090 v0.15.1](assets/perf-uplift.svg)
+
+![Qwen3.8-27B on one Tesla V100 32 GB: ashalliants/ninfer-3090 with DFlash2 and MTP3 against Lapilli on the same card](assets/v100-qwen38-27b.svg)
 
 This model card is the version-controlled source for
 [WarlaxZ/Qwen3.8-27B-NInfer-3090](https://huggingface.co/WarlaxZ/Qwen3.8-27B-NInfer-3090).
@@ -168,6 +172,22 @@ Before the small-T Q6 kernel, the 6-bit head's 8-token verify took 2.56 ms again
 upstream's 8-bit head and cancelled DFlash2's gain (−0.6% on the bench); with it the head reads
 at about 850 GB/s from 3 to 8 tokens.
 
+**Against the best published figures (2026-11-26).** Through `ninfer-serve` with the launcher's
+settings (DFlash2 K7 + draft head + n-gram copies, `rk4v4` KV), greedy, on one RTX 3090 under Windows
+at 315 W, master `178d3b5e` (the 98K-token row with the small-T P-tile fix that followed it):
+
+| Workload | This artifact | Best other published figure on one RTX 3090 |
+|---|---:|---:|
+| Code, six prompts, 1,024 tokens each | **194.6 tok/s** | 140 (open-jet megakernel, Q4_K_M) |
+| Chat, syv-ai's eight prompts | **133.2 tok/s** | 131.2 (syv-ai HyperQwen, greedy) |
+| No speculation (`ninfer_bench` tg128, INT8 KV) | **47.7 tok/s** | 42.9 (open-jet) |
+| 98K-token context | 94.0 tok/s | **95.9** (open-jet) |
+| Eight requests at once (MTP3, INT8 KV) | **421.4 tok/s** | 407.3 (syv-ai HyperQwen) |
+| Prefill, 1.2K-token prompt | **2,367 tok/s** | 1,940 at 1K (syv-ai HyperQwen) |
+
+The other figures are their authors' own, from different machines, quants and power limits. Method
+and sources: [RTX 3090 comparison](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance.md#qwen38-27b-against-the-best-published-rtx-3090-figures-2026-11-26).
+
 **Against llama.cpp.** Decode speed on one RTX 3090, one stream, greedy, 8K context. The llama.cpp
 figures are not ours: they are Hsiu-Chi Tsai's
 [published measurements](https://hackmd.io/@thc1006/qwen3-8-27b-speculative-decoding-rtx-3090)
@@ -198,6 +218,17 @@ With the desktop holding 1.6 GiB, the DFlash2 profile starts at 188,416 tokens w
 and is refused at 196,608, so `run.bat` now defaults to 188,416. `run.bat` no longer passes
 `--embedding-q4` or `--lm-head-q6`, which this artifact does not need; the upstream file therefore
 no longer fits the default profiles.
+
+Since 2026-11-26 the launcher profiles (all but `none`) keep only the token embedding's first 8,192
+rows in VRAM and read the rest from pinned RAM (`--hot-embedding-rows 8192`): the same output bit for
+bit, no measured speed change, 622 MiB more for the KV cache. That day, on a desktop holding about
+1.5 GiB, the DFlash2 profile started at 188,416 with 1.48-1.61 GiB free with them and fitted to
+182,272 without them; the MTP profile's two lanes at 262,144 started with 1.90 GiB free (1.17 GiB
+without). With `NINFER_SPEC=mtp` and three or more lanes, each request is capped at 131,072 tokens
+and the shared pool is sized to the card: on Windows 11 at the 315 W limit, 330,240 tokens at four
+lanes (932 MiB free), so four 75-84K-token agent sessions with ~95% cached follow-ups all ran at
+once: 119.9 tok/s aggregate against 98.7 with the earlier one-context pool (+21%), a batch of 56.7 s
+against 68.9 s, and the worst first-token wait 13.4 s against 41.0 s.
 
 **Smoke tests.** These all completed coherently:
 

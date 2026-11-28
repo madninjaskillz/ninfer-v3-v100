@@ -1,6 +1,6 @@
 ---
 name: release
-description: Cut a NInfer-3090 GitHub release end to end. Asks for the version (suggests one), builds the Windows and Linux (WSL) binaries from the same commit, packages them, writes customer-facing release notes, and publishes. Use when the user says "cut a release", "build the release", "ship vX.Y.Z" or similar.
+description: Cut a NInfer-3090 GitHub release end to end. Asks for the version (suggests one), builds the Windows, Linux RTX 3090 (WSL) and Linux Tesla V100 (sm_70, also built under WSL) binaries from the same commit, packages all three, writes customer-facing release notes, and publishes. Use when the user says "cut a release", "build the release", "ship vX.Y.Z" or similar.
 ---
 
 # Cut a NInfer-3090 release
@@ -11,6 +11,19 @@ and the judgement calls. If the doc and this skill disagree, the doc wins; fix t
 
 Outward-facing steps (pushing, merging, tagging, creating the release) are listed below with a
 confirmation point. Everything before that is local.
+
+**Where files go (WSL side).** Everything this release writes on WSL lives under one folder,
+`~/.cache/ninfer-release/X.Y.Z/`, never loose in `~`. Use `src/` for the `git archive` export and its
+`build-linux` tree, and `checks/` for unpacked archives, smoke-test folders, `ldd` lists, logs and
+helper scripts. v0.19.0 left `~/ninfer-rel-0.19.0`, `~/ninfer-rel-0.19.0-v100`, `~/v100-unpack`,
+`~/lsmoke` and `~/ldd70.txt`/`~/ldd86.txt` in the home folder, and earlier releases left more. The
+folder is under `$HOME`, so ccache's `base_dir` still applies (see `AGENTS.md`). The parent
+`~/.cache/ninfer-release/` also holds the Vast `instance_id`, so only ever delete the version folder.
+Step 8 deletes it once the release is published.
+
+Files the session writes on the Windows side stay in the session scratchpad: the step 4 launch script,
+`.ps1` helpers, and the Windows zip's smoke-test folder. The scratchpad belongs to the session and is
+not in the WSL home folder. Anything created or unpacked *inside* WSL goes in `checks/`.
 
 ## 1. Pick the version
 
@@ -93,6 +106,13 @@ Not the audience: people who want kernel details. Those go in a short "Under the
 - Group by what the reader does, not by PR. List PR numbers once at the top or at the end.
 - Breaking changes and upgrade steps go in a section the reader cannot miss, near the top.
 - Finish with "Also fixed" (one line each, symptom first, not cause) and install/upgrade pointers.
+- **Three archives, named in full** (as in `RELEASE_NOTES_0.19.0.md`): `ninfer-rtx3090-windows-x64-<VERSION>.zip`,
+  `ninfer-rtx3090-linux-x64-<VERSION>.tar.gz`, `ninfer-v100-linux-x64-<VERSION>.tar.gz`, plus
+  `SHA256SUMS-vX.Y.Z-{windows,linux,linux-v100}.txt`. "Install and upgrade" gets one line per archive with
+  its launcher (`.\run.bat`, `./run.sh`, `./run-v100.sh`). "Verification" gets one bullet per archive saying
+  exactly what ran. For V100, say whether it was served on a real V100 or only built and dependency-checked,
+  and that the 3090 archives do not start on a V100 and the V100 archive does not start on a 3090. Add a
+  short "The Tesla V100 archive" section when anything about it changed (requirements, launcher, size).
 - Title for the GitHub release: `NInfer-3090 vX.Y.Z - <the headline outcome in plain words>`.
 - No marketing superlatives, no emoji, no internal jargon (ReplaySSM, cohort, lane) without a gloss.
 
@@ -115,10 +135,24 @@ build tree per `AGENTS.md`). Set `VERSION`, add the notes, refresh the README hi
 number or capability changed. Commit with a conventional subject (`docs: release vX.Y.Z`) and the
 attribution lines from the session. Do not push yet.
 
-## 4. Build both platforms from the same commit
+## 4. Build all three archives from the same commit
 
-The binaries do not embed `VERSION`; build from the release branch commit. The GPU is usually
-loaded by the user's server, but compiling needs none.
+Every release ships three archives: Windows (sm_86), Linux RTX 3090 (sm_86) and Linux Tesla V100
+(sm_70). A build holds one architecture, so the V100 is a third build. See "The Tesla V100 archive" in
+the doc.
+
+The binaries do not embed `VERSION`; build from the release branch commit.
+
+**No `-lineinfo` in release builds.** The library targets build without it by default
+(`NINFER_CUDA_LINEINFO`, OFF): it changes no machine code, but it made every kernel image about 4x larger,
+the binaries about 75% bigger, and the CUDA driver keeps each loaded image in host RAM for the life of the
+server. Never pass `-DNINFER_CUDA_LINEINFO=ON` to a release tree; both packagers refuse a tree configured with
+it on (any value CMake treats as true). **The V100 tree also builds without PTX** (`NINFER_CUDA_PTX`, `AUTO` by
+default, which is off for `CMAKE_CUDA_ARCHITECTURES=70` even in a tree first configured for 86; a V100 never runs
+the PTX), and `package-release.sh` refuses a V100 tree that embeds it. Leave `NINFER_CUDA_PTX` at `AUTO`. The sm_86 trees keep PTX so they still run on newer cards. V100 `ninfer-serve`: 1,473 MB with
+both, 448 MB without. The first build of each tree after the switch recompiles
+every CUDA object (the flags changed, so ccache misses): allow about twice the usual build time once. The GPU is usually
+loaded by the user's server, but compiling needs none (the V100 build needs no V100 either).
 
 **Windows** (PowerShell): import the VS 2022 BuildTools environment (AGENTS.md), use the existing
 `build-ninja` tree without reconfiguring, ensure `NINFER_BUILD_BENCHMARKS` is ON, then
@@ -127,13 +161,23 @@ most of it hits. Check that the tree compiles the release commit's source (workt
 `worktree-build-tree-gotcha`).
 
 **Linux** (WSL), in parallel with the Windows build: export a fresh `git archive` of the release
-commit to `~/ninfer-rel-X.Y.Z`, configure with `-DCMAKE_CUDA_ARCHITECTURES=86 -DBUILD_TESTING=OFF
+commit to `~/.cache/ninfer-release/X.Y.Z/src`, configure with `-DCMAKE_CUDA_ARCHITECTURES=86 -DBUILD_TESTING=OFF
 -DNINFER_BUILD_BENCHMARKS=ON`, build the same three targets. Run it with the Bash tool's
 `run_in_background` on the `wsl.exe -e bash -lc "..."` call, never `& disown`. If ninja dies with
 `posix_spawn: Resource temporarily unavailable`, use the `systemd-run --scope` recipe in the doc. Verify
 `ccache -s` hits rather than clearing the cache.
 
-Write the WSL steps to a script in the scratchpad and run it as `wsl.exe -u root -e systemd-run --scope
+**Linux V100** (WSL), from the same `src/` export: configure a second tree, `src/build-v100`, with
+`-DCMAKE_CUDA_ARCHITECTURES=70 -DBUILD_TESTING=OFF -DNINFER_BUILD_BENCHMARKS=ON` and CUDA 12.8 (13.0
+dropped sm_70, so `CUDACXX` must point at 12.8), then build `ninfer-serve` and `ninfer_bench`. The Linux archives ship `ninfer` as a link to `ninfer-serve` (the server
+runs as the CLI when started under the name `ninfer`), so two real binaries, not three: three separate 1.37 GB sm_70
+binaries put the V100 tarball over GitHub's 2 GiB limit in v0.20.0. `scripts/v100_build.sh` does the configure
+(`BUILD_DIR=<src>/build-v100 scripts/v100_build.sh ninfer-serve ninfer_bench`).
+Run it **after** the sm_86 build in the same script, not beside it: two nvcc builds at once can exhaust WSL's
+memory at link time. The Windows build can still run alongside. Check `ccache -s` as above.
+
+Write the WSL steps to a script in the (Windows-side) scratchpad; inside it, send logs to
+`~/.cache/ninfer-release/X.Y.Z/checks/`, not `~`. Run it as `wsl.exe -u root -e systemd-run --scope
 --quiet --uid=<you> --gid=<you> -p TasksMax=infinity -- bash -l /mnt/c/.../script.sh`. From the Bash tool
 set `MSYS_NO_PATHCONV=1`, or Git Bash rewrites `/mnt/c/...` into `C:/Program Files/Git/mnt/c/...` and the
 launch fails instantly with exit 127 (it still looks "completed"; read the output). The build takes about
@@ -151,7 +195,11 @@ touches the instance in its own state file).
   refined and the zip repackaged), then start it in the background; see "Windows without a card, from WSL" in
   `docs/maintainer/release-process.md`.
 - Linux: `scripts/vast/vast-up.sh <repo>` (failures destroy the instance), then `vast-release-linux.sh <repo>`, then `vast-destroy.sh`.
-  Put a backstop (`send_later`) to destroy the instance too.
+  Put a backstop (`send_later`) to destroy the instance too. `vast-release-linux.sh` builds and packages
+  **sm_86 only**; it has no V100 step. Until it gains one, build the V100 archive by hand on the same
+  instance before destroying it (configure `build-v100` with `v100_build.sh`, then
+  `NINFER_PACKAGE_TARGET=v100 NINFER_BUILD_ROOT=<tree> scripts/package-release.sh`, and pull `dist/*v100*`
+  back), and say in the report that it was manual.
 - The Windows archive then cannot be run: the notes' Verification section must say built and
   dependency-checked only, and step 6's stripped-`PATH` and card smoke tests for Windows are unverified.
   Say so in the final report.
@@ -164,19 +212,37 @@ touches the instance in its own state file).
   commit, and the packager refuses without them. Copy `VERSION` and `docs/release-notes/RELEASE_NOTES_X.Y.Z.md` (keep the `docs/release-notes/` folder) from
   `/mnt/c/...` into the export first. Then run `scripts/package-release.sh` inside WSL against the Linux build tree, then copy
   `dist/*linux*` back to `C:\ninfer-fork\ninfer-3090\dist` (or the release worktree's `dist`).
-- Result: two archives and `SHA256SUMS-vX.Y.Z-{windows,linux}.txt`. Asset must be under 2 GiB each
-  (GitHub's limit); report the sizes.
+- Linux V100: in the same export, `NINFER_PACKAGE_TARGET=v100 NINFER_BUILD_ROOT=<src>/build-v100
+  scripts/package-release.sh`. It refuses a tree with no `sm_70` code. It writes
+  `ninfer-v100-linux-x64-<VERSION>.tar.gz` and `SHA256SUMS-vX.Y.Z-linux-v100.txt`; copy both back with the rest.
+- Result: three archives and `SHA256SUMS-vX.Y.Z-{windows,linux,linux-v100}.txt`. Each asset must be under
+  2 GiB (GitHub's limit); report the sizes, and compare them with the previous release's. The V100 tarball used
+  to be the one at risk (2,125,147,854 bytes in v0.19.0, 22 MB under; 2,246,329,497 with three separate binaries
+  in v0.20.0). Without `-lineinfo` and PTX its binaries are about 70% smaller, so it should now sit far under the
+  limit. Archives about as large as the previous release's mean the tree was built with `-lineinfo` (or, for the
+  V100, with PTX): check `NINFER_CUDA_LINEINFO` and `NINFER_CUDA_PTX_EFFECTIVE` in its `CMakeCache.txt` before publishing.
 
 ## 6. Verify before publishing
 
 Run the "Checks before publishing" list in the doc: `scripts/check-linux-scripts.sh`, checksums
-(inner and outer) for both archives, the Windows exes starting with a stripped `PATH` from an
-extracted copy, the Linux archive's `./ninfer-serve --help` and `./run.sh --help` from a fresh unpack,
-and `ldd` for new dynamic dependencies (update `docs/release-archive-linux.md` if they changed).
+(inner and outer) for all three archives, the Windows exes starting with a stripped `PATH` from an
+extracted copy, each Linux archive's `./ninfer-serve --help` and its launcher's `--help` (`./run.sh --help`,
+`./run-v100.sh --help`) from a fresh unpack, and `ldd` for new dynamic dependencies (update
+`docs/release-archive-linux.md` / `docs/release-archive-v100.md` if they changed). Do the
+Linux checks in `~/.cache/ninfer-release/X.Y.Z/checks/`. Unpack each archive into its own folder there
+(`checks/linux-sm86/`, `checks/linux-v100/`), and save each `ldd` list beside it (`checks/ldd-sm86.txt`,
+`checks/ldd-v100.txt`). Also confirm the V100 server really holds sm_70 code and the sm_86 one does not
+(`cuobjdump --list-elf ninfer-serve`): swapped trees would still pass every other check.
 
 The real-card smoke test (default launcher profile serves a chat completion) needs free VRAM: ask the
 user whether the 3090 is free before running it. If they say no, do not skip silently: record it as
 unverified in the final report.
+
+The V100 archive needs a real V100 (`./run-v100.sh qwen38-27b`, one chat completion). The 3090 PC cannot run
+it. Ask the user up front where the V100 host is and whether it is free (it is shared; check the GPU lock
+and `ps` there as `CLAUDE.md` says, and don't compile or run beside someone's timing). If there is no V100
+to hand, the notes' Verification section says the V100 archive was built and dependency-checked only, and
+the report lists it as unverified.
 
 Smoke-test recipe: extract the zip into the scratchpad, make `models\` a directory junction to
 `C:\ninfer-fork\ninfer-3090\models`, set `PATH` to `C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0`
@@ -198,17 +264,19 @@ Wait for explicit approval, then:
 1. Push the branch, open a PR to `master` (`gh pr create -R ashalliants/ninfer-3090`), merge it once
    checks pass. **Always pass `-R ashalliants/ninfer-3090`**; without it `gh` targets the upstream fork.
 2. Update local `master`, create an annotated tag `vX.Y.Z-rtx3090` on the merge commit, push it.
-3. `gh release create vX.Y.Z-rtx3090 <zip> <tar.gz> <both SHA256SUMS> -R ashalliants/ninfer-3090
+3. `gh release create vX.Y.Z-rtx3090 <zip> <linux tar.gz> <v100 tar.gz> <all three SHA256SUMS> -R ashalliants/ninfer-3090
    --notes-file docs/release-notes/RELEASE_NOTES_X.Y.Z.md --title "NInfer-3090 vX.Y.Z - ..." --latest`
 4. Confirm with `gh release view ... --json name,isDraft,assets,tagName -R ashalliants/ninfer-3090` (there
    is no `isLatest` field) and `gh release list -L 2 -R ashalliants/ninfer-3090`, which shows "Latest":
-   four assets, state `uploaded`, sizes equal to the local files.
+   six assets (three archives, three checksum files), state `uploaded`, sizes equal to the local files.
 
 ## 8. Report
 
 Give the release URL, asset sizes, what was verified and what was not, and any adverse findings
 from the notes (regressions, costs). Update `docs/maintainer/release-process.md` with any new trap
-hit, and clean `dist/` and the `~/ninfer-rel-*` export only after the release is confirmed.
+hit. Once the release is confirmed, clean `dist/` and delete `~/.cache/ninfer-release/X.Y.Z/` (the
+export and every check folder in it). Then check that the release left nothing in `~` (`ls ~` against
+what was there before) and remove anything it did; say in the report what was deleted.
 
 ## Traps hit in v0.15.0 (all cost a retry)
 
@@ -217,7 +285,7 @@ hit, and clean `dist/` and the `~/ninfer-rel-*` export only after the release is
   Add the notes in a second commit afterwards; that does not affect the built binaries. Windows then
   reports `<VERSION>+<commit>` and the `git archive` Linux build reports `<VERSION>`; both are expected.
 - **WSL export:** from Git Bash `~` is the Windows home. Pipe it in instead:
-  `git archive HEAD | wsl.exe -e bash -c 'mkdir -p ~/ninfer-rel-X && tar -x -C ~/ninfer-rel-X'`.
+  `git archive HEAD | wsl.exe -e bash -c 'mkdir -p ~/.cache/ninfer-release/X/src && tar -x -C ~/.cache/ninfer-release/X/src'`.
 - **The `systemd-run --scope` shell has no nvcc on `PATH`.** Start the build script with
   `export PATH=/usr/local/cuda-12.8/bin:$PATH CUDACXX=/usr/local/cuda-12.8/bin/nvcc`, or CMake fails with
   "No CMAKE_CUDA_COMPILER could be found".
@@ -265,8 +333,10 @@ un.bat" qwen38-27b'
 - **Repackage after filling in Verification:** delete `dist/*X.Y.Z*` and the WSL export's `dist/*X.Y.Z*`,
   copy the final notes into the export, run both packagers, and re-check both checksums. The Windows zip
   hash changes, so do not reuse the first `SHA256SUMS`.
-- **Do not compare the Linux `ldd` list by eye.** Save the previous release's list and `diff` it, or say
-  in the report that it was not compared.
+- **Do not compare the Linux `ldd` list by eye.** `diff` it against the previous release's list, or say
+  in the report that it was not compared. The previous release's folder has been deleted by then, so
+  get its list from its published tarball: `gh release download <previous tag> -R ashalliants/ninfer-3090
+  -p '*linux*.tar.gz' -D ~/.cache/ninfer-release/X.Y.Z/checks/previous`, unpack it there and run `ldd`.
 
 
 ## Traps hit in v0.16.2

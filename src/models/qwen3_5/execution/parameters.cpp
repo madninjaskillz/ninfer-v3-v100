@@ -6,6 +6,8 @@
 #include "core/weight_view.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
@@ -74,6 +76,66 @@ public:
         (void)projection; (void)first_format; (void)first_rows; (void)second_format;
         (void)second_rows; (void)input_rows;
 #endif
+    }
+
+    // sm_70: the Qwen3.6-35B-A3B's Q8 mixer projections (the GDN and attention input parents and
+    // the 2,048 x 4,096 output projections) take the cuBLAS prefill route, which on Volta is FP16:
+    // the weight dequantised to FP16 (one rounding of code x group scale) and an FP16 tensor-core
+    // GEMM with FP32 accumulation, where their own prefill kernels run Ampere mma.sync under
+    // emulation (13-38 ms a call at 4,096 tokens against 1-2.6 ms). Decode and verify keep their
+    // kernels: the route opens only from the prefill gate (ops::cublas_prefill_min_tokens).
+    // NINFER_SM70_Q8_PREFILL_CUBLAS=0 keeps the projections on their own kernels.
+    void q8_prefill_route(LinearParameters& p, std::int32_t n, std::int32_t k) const {
+#if defined(NINFER_SM70)
+        static const bool enabled = [] {
+            const char* value = std::getenv("NINFER_SM70_Q8_PREFILL_CUBLAS");
+            return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+        }();
+        if (!enabled || !model_.options().prefill_a8 || !model_.options().prefill_cublas) { return; }
+        if (p.policy == ops::LinearPolicy::A16Only && p.weight.qtype == QType::Q8_G32_FP16 &&
+            p.weight.n == n && p.weight.k == k) {
+            p.policy = ops::LinearPolicy::AllowPrefillCublas;
+        }
+#else
+        (void)p; (void)n; (void)k;
+#endif
+    }
+
+    // The input projections are the separable half of the trade, as for the split parents: they
+    // also honour --no-prefill-cublas-projections. The output projections follow --prefill-cublas.
+    void q8_prefill_route(ops::ProjectionWeights& projection, std::int32_t n,
+                          std::int32_t k) const {
+        if (!model_.options().prefill_cublas_projections) { return; }
+        if (auto* single = std::get_if<LinearParameters>(&projection)) {
+            q8_prefill_route(*single, n, k);
+        }
+    }
+
+    // sm_70: NVFP4 and FP8 weights (NVIDIA's Qwen3.8-27B-NVFP4-QAD) take the cuBLAS prefill route,
+    // which on Volta materialises them exactly as FP16 and runs an FP16 tensor-core GEMM with FP32
+    // accumulation; their own prefill kernels run Ampere mma.sync under emulation there. Decode and
+    // verify keep their kernels: the route opens only from the prefill gate. Covers the MLP and the
+    // output projections; NINFER_SM70_FP_PREFILL_CUBLAS=0 keeps them on their own kernels.
+    void fp_prefill_route(LinearParameters& p) const {
+#if defined(NINFER_SM70)
+        static const bool enabled = [] {
+            const char* value = std::getenv("NINFER_SM70_FP_PREFILL_CUBLAS");
+            return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+        }();
+        if (!enabled || !model_.options().prefill_a8 || !model_.options().prefill_cublas) { return; }
+        if (p.policy == ops::LinearPolicy::A16Only &&
+            (p.weight.qtype == QType::NVFP4 || p.weight.qtype == QType::FP8_E4M3FN_ROW_BF16)) {
+            p.policy = ops::LinearPolicy::AllowPrefillCublas;
+        }
+#else
+        (void)p;
+#endif
+    }
+
+    // The attention and GDN input parents, which also honour --no-prefill-cublas-projections.
+    void fp_prefill_route(ops::ProjectionWeights& projection) const {
+        if (!model_.options().prefill_cublas_projections) { return; }
+        if (auto* single = std::get_if<LinearParameters>(&projection)) { fp_prefill_route(*single); }
     }
 
     LinearParameters linear(WeightId id) const {
@@ -172,6 +234,8 @@ public:
                             rotated_linear(w.down)};
         integer_route(out.gate_up, {QType::Q4_G64_FP16, QType::T2_G128_FP16}, 34816, 5120);
         integer_route(out.down, {QType::Q4_G64_FP16, QType::Q5_G64_FP16, QType::T2_G128_FP16}, 5120, 17408);
+        fp_prefill_route(out.gate_up);
+        fp_prefill_route(out.down);
         // --mlp-a8-decode is a separate verify-phase trade from --prefill-a8: it must admit the
         // decode route by this profile's own format/shape, not by whether prefill promotion
         // already ran, so the two flags stay orthogonal as documented.
@@ -222,6 +286,10 @@ public:
                                7168, 5120);
             integer_route_pair(attention_projection, QType::T2_G128_FP16, 7168, QType::T2_G128_FP16,
                                7168, 5120);
+            q8_prefill_route(attention_output, 2048, 4096);
+            fp_prefill_route(attention_output);
+            fp_prefill_route(attention_projection);
+            q8_prefill_route(attention_projection, 9216, 2048);
             out.mixer = AttentionParameters{std::move(attention_projection), tensor(a->query_norm),
                                             tensor(a->key_norm), std::move(attention_output)};
             out.projection_prefetch =
@@ -237,6 +305,10 @@ public:
                                5120);
             integer_route_pair(gdn_projection, QType::T2_G128_FP16, 4096, QType::T2_G128_FP16,
                                12288, 5120);
+            q8_prefill_route(gdn_output, 2048, 4096);
+            fp_prefill_route(gdn_output);
+            fp_prefill_route(gdn_projection);
+            q8_prefill_route(gdn_projection, 12288, 2048);
             out.mixer = GdnParameters{
                 std::move(gdn_projection),
                 ops::prepare_gdn_gating_proj_weights(model_.input(g.a_projection),
@@ -432,18 +504,27 @@ private:
 Parameters::Parameters(const Model& source) : model(source) {
     const Prepare prepare(model);
     const auto& w        = model.weights();
-    text.token_embedding = native_weight(model.weight(w.text.token_embedding).view);
-    text.output_head        = prepare.head(w.text.output_head_use);
-    text.output_head_shares = prepare.head_shares(w.text.output_head_shares);
-    if (text.token_embedding.qtype == QType::T2_G128_FP16) {
+    text.token_embedding.table = native_weight(model.weight(w.text.token_embedding).view);
+    text.output_head           = prepare.head(w.text.output_head_use);
+    text.output_head_shares    = prepare.head_shares(w.text.output_head_shares);
+    if (text.token_embedding.table.qtype == QType::T2_G128_FP16) {
         // A ternary checkpoint stores its token table rotated by the same hidden-width signs as
         // every 5120-wide input, the output head's among them; the table has no Use of its own.
         if (!rotated(text.output_head.hadamard_signs) ||
-            text.output_head.hadamard_signs.ne[0] != text.token_embedding.k) {
+            text.output_head.hadamard_signs.ne[0] != text.token_embedding.table.k) {
             throw std::invalid_argument(
                 "a T2 token embedding needs a rotated output head carrying the hidden-width signs");
         }
-        text.token_embedding_signs = text.output_head.hadamard_signs;
+        text.token_embedding.signs = text.output_head.hadamard_signs;
+    }
+    if (const HotEmbedding* hot = model.hot_embedding()) {
+        // Load accepted only an unrotated Q4_G64_FP16 table (loading::bind_text).
+        if (rotated(text.token_embedding.signs)) {
+            throw std::logic_error("--hot-embedding-rows needs an unrotated token embedding");
+        }
+        text.token_embedding.table    = hot->cold;
+        text.token_embedding.hot      = hot->hot;
+        text.token_embedding.hot_rows = hot->rows;
     }
     text.final_norm      = prepare.tensor(w.text.final_norm);
     text.rank_count = w.text.stages.stages();

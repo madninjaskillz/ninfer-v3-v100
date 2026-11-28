@@ -15,6 +15,13 @@ set -euo pipefail
 #                    --spec dflash2. Executables older than the 5120x17408 Q4 linear_add route refuse
 #                    it at startup. Figures published before 2026-10 were measured against the
 #                    upstream neroued pin 1cbd84e7 (v2 18dfc887), 19.0 GiB.
+#   qwen38-27b-qad   Qwen3.8-27B from NVIDIA's NVFP4 QAD checkpoint, 19.0 GiB
+#                    (WarlaxZ/Qwen3.8-27B-NVFP4-QAD-NInfer-V100, recipe qwen3_8_27b_nvfp4_qad): the same
+#                    model as qwen38-27b, quantization-aware distilled by NVIDIA so its NVFP4/FP8 weights
+#                    track BF16 more closely (lower perplexity than qwen38-27b on every domain measured),
+#                    but slower to decode. Carries vision, MTP and (revision 2026-11-27) the Q4/Q5 build's
+#                    DFlash2 drafter (NINFER_SPEC=dflash2). Measured on the Tesla
+#                    V100; not yet on the RTX 3090. Needs a build from master after 2026-11-26.
 #   bonsai2-27b      Ternary Bonsai 2 27B, 8.9 GiB. Prism ML's ternary Qwen3.8-27B (2.125 bits per
 #                    weight, Hadamard-rotated) converted by this fork's bonsai2_27b_ternary recipe
 #                    (WarlaxZ/Ternary-Bonsai-2-27B-NInfer-3090), with the MTP and DFlash2 heads
@@ -55,7 +62,7 @@ set -euo pipefail
 # otherwise. `apt-get install aria2` / `brew install aria2` to opt in.
 
 usage() {
-  printf 'usage: %s <model>\n\n  qwen38-27b (recommended)\n  bonsai2-27b\n  qwen36-27b\n  qwen36-35b-a3b\n  qwen38-flash-next (preview)\n  qwen38-flash-next-iq3 (preview, Unsloth UD-IQ3_XXS)\n  inkling2-mini (Tesla V100 or RTX 3090)\n' \
+  printf 'usage: %s <model>\n\n  qwen38-27b (recommended)\n  qwen38-27b-qad (NVIDIA NVFP4 QAD: higher accuracy, slower)\n  bonsai2-27b\n  qwen36-27b\n  qwen36-35b-a3b\n  qwen38-flash-next (preview)\n  qwen38-flash-next-iq3 (preview, Unsloth UD-IQ3_XXS)\n  inkling2-mini (Tesla V100 or RTX 3090)\n' \
     "${0##*/}" >&2
 }
 
@@ -71,6 +78,16 @@ case "${1:-}" in
     expected_sha256='38304957e3e8b43122ef109e05bad1e18600f8f300e3347fda3092fc51acc381'
     label='the Qwen3.8-27B model (17.7 GiB)'
     tests_variable='NINFER_QWEN3_8_27B_WEIGHTS'
+    ;;
+  qwen38-27b-qad)
+    artifact='qwen3_8_27b_nvfp4_qad.ninfer'
+    owner='WarlaxZ'
+    repo='Qwen3.8-27B-NVFP4-QAD-NInfer-V100'
+    revision='ca21fddeb4077f717f23505144005901f7339a5f'
+    expected_size=20386365952
+    expected_sha256='7c62491a31ce950f8ad2053861f03843dd1c75064028ab2e072607b6a8dadcb1'
+    label='the Qwen3.8-27B NVIDIA NVFP4 QAD model (19.0 GiB)'
+    tests_variable=''  # no real-model test reads this artifact
     ;;
   bonsai2-27b)
     artifact='bonsai2_27b.ninfer'
@@ -274,15 +291,16 @@ graft_sha_ok() {
   [ "$actual" = "$2" ]
 }
 
-# Flash-Next's MTP draft vocabulary (ninfer-serve reads <model>.draft-vocab on a Tesla V100; --mtp-draft-vocab off ignores it): the
-# 106,299 token ids the drafter of jesdga's Basalt packs proposes from (convert/mtp/rt/draft_vocab.bin in
+# Flash-Next's MTP draft vocabulary from jesdga's Basalt packs, on request only (NINFER_DRAFT_VOCAB=basalt):
+# the 106,299 token ids their drafter proposes from (convert/mtp/rt/draft_vocab.bin in
 # huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt, also used by chris83-dev's Lapilli-V100 port). It is
 # their file, under their licence (Qwen Community License 1.0, the LICENSE in that repo): this script
 # downloads it from their repo, pinned to a revision and sha256, and NInfer does not redistribute it.
-# Best-effort: without it the drafter scores the full head, and the output is the same either way.
-# NINFER_DRAFT_VOCAB=off skips it.
+# ninfer-serve does not need it: its default on a Tesla V100 (--mtp-draft-vocab auto) derives a list from
+# the model's tokenizer, which measured faster. The Basalt list is read only when named:
+# --mtp-draft-vocab <model>.draft-vocab.
 fetch_draft_vocab() {
-  [ -n "${draft_vocab:-}" ] && [ "${NINFER_DRAFT_VOCAB:-}" != 'off' ] || return 0
+  [ -n "${draft_vocab:-}" ] && [ "${NINFER_DRAFT_VOCAB:-}" = 'basalt' ] || return 0
   local rev='fc721830e519ab52012d372e89b90d9a7df30ff2'
   local url="https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt/resolve/$rev/convert/mtp/rt/draft_vocab.bin"
   local sha='b1e1d3a7a9e4bf862dcd5923ce661fb59bbd07907e594df5cf86a62ac235cb91'
@@ -295,12 +313,12 @@ fetch_draft_vocab() {
   if ! curl -sSL --fail --output "$path.part" "$url" 2>/dev/null || ! graft_sha_ok "$path.part" "$sha"; then
     # A stale file that failed its check goes too, so the server never reads an unverified list.
     rm -f -- "$path.part" "$path" 2>/dev/null || true
-    printf '%s\n' 'MTP draft vocabulary: skipped (download or sha256 check failed); the drafter uses the full head.' >&2
+    printf '%s\n' 'MTP draft vocabulary: skipped (download or sha256 check failed).' >&2
     return 0
   fi
   if ! mv -f -- "$path.part" "$path" 2>/dev/null; then
     rm -f -- "$path.part" "$path" 2>/dev/null || true
-    printf '%s\n' 'MTP draft vocabulary: skipped (could not save it); the drafter uses the full head.' >&2
+    printf '%s\n' 'MTP draft vocabulary: skipped (could not save it).' >&2
     return 0
   fi
   printf 'MTP draft vocabulary ready: %s\n' "$path"
@@ -407,6 +425,6 @@ if [ -n "$ngram_name" ]; then
     printf '(run.bat on Windows: set NINFER_NGRAM_VOLUME to that file).\n'
   fi
 fi
-printf 'Point the tests at it with:  export %s=%s\n' "$tests_variable" "$model"
+[ -z "$tests_variable" ] || printf 'Point the tests at it with:  export %s=%s\n' "$tests_variable" "$model"
 fetch_draft_vocab
 fetch_graft "$1"

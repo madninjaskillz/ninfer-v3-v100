@@ -22,11 +22,14 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_bench_support_test
   ninfer_chat_templates_test
   ninfer_chunked_reservation_test
+  ninfer_stream_a8_registration_test
+  ninfer_cli_dispatch_test
   ninfer_cli_options_test
   ninfer_context_cost_measure_test
   ninfer_context_cost_test
   ninfer_context_store_binding_test
   ninfer_context_store_test
+  ninfer_cooperative_kernels_env_test
   ninfer_dashboard_page_test
   ninfer_device_sync_invalid_test
   ninfer_effective_thinking_budget_test
@@ -50,6 +53,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_ggml_linear_registry_test
   ninfer_ggml_mma_emulation_test
   ninfer_grammar_test
+  ninfer_inkling2_constraint_test
   ninfer_greedy_identity_test
   ninfer_hadamard_overlap_test
   ninfer_hc_int8_codec_test

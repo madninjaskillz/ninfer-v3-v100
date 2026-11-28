@@ -65,6 +65,7 @@ The built-in recipes are ordinary Python functions in
 | `qwen3_6_35b_a3b` | Q4 experts, Q5/Q6 expert down, Q8 shared/projection weights | None |
 | `qwen3_6_27b_nvfp4` | Imported NVFP4, selected BF16 projections, Q8 vocabulary weights | `quantized` |
 | `qwen3_8_27b_nvfp4` | Imported NVFP4/FP8, FP8 embedding generated from BF16 | `quantized` |
+| `qwen3_8_27b_nvfp4_qad` | NVIDIA's quantization-aware-distilled NVFP4/FP8 mix ([nvidia/Qwen3.8-27B-NVFP4-QAD](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4-QAD)) imported from ModelOpt naming: NVFP4 codes and scales word for word, FP8 codes word for word with the per-matrix scale rounded to BF16 rows (gain within 2^-8); Q8 embedding generated from its BF16 | `mtp` (Qwen/Qwen3.8-27B's MTP tensors; the export keeps only 11 of 15) |
 | `bonsai2_27b_ternary` | Imported ternary T2 text tower with Hadamard-rotated Uses; the embedding is T2 too, stored inverse-rotated and restored to the primal basis by the runtime on gather | `ternary` (GGUF) |
 
 These names select conversion choices. Runtime execution is selected from the architecture,
@@ -84,6 +85,21 @@ python3 -m tools.convert \
   --proposal \
   --name qwen3.8-27b \
   --out models/qwen3_8_27b_nvfp4.ninfer
+```
+
+For NVIDIA's QAD checkpoint, MTP needs the original model's last shard
+(`model-00018-of-00018.safetensors`, with its `config.json` and an index naming that shard's tensors):
+
+```bash
+python3 -m tools.convert \
+  --model /path/to/Qwen3.8-27B-NVFP4-QAD \
+  --recipe qwen3_8_27b_nvfp4_qad \
+  --source mtp=/path/to/Qwen3.8-27B-mtp-shard \
+  --components text,vision,mtp \
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
+  --proposal \
+  --name qwen3.8-27b-nvfp4-qad \
+  --out models/qwen3_8_27b_nvfp4_qad.ninfer
 ```
 
 Vision uses the main source, and so does MTP unless `--source mtp=PATH` supplies a separately trained
@@ -552,6 +568,22 @@ including explicit groups. `output.write_codes` performs the registered packing 
 codes/scales; the method should not duplicate that byte-layout logic. Direct output uses
 `output.write_values`. Keep source blocks and temporary device tensors bounded to the method's
 working set. `--rows-per-chunk` defaults to 512; custom methods own how they use it.
+
+## Add a speculative component from another artifact
+
+`tools/artifact/add_component.py` copies one component (its config, objects, bindings and uses) from a
+donor artifact into a new copy of a base artifact, byte for byte, without the original sources:
+
+```bash
+python3 -m tools.artifact.add_component base.ninfer donor.ninfer out.ninfer --component dflash2
+```
+
+Neither input changes, and every base object, binding and use is kept as it was, so the base's own
+components decode exactly as before. The component's objects must be its own in the donor, and its
+uses may reach the base only through parameters both artifacts bind with the same tensor shape
+(DFlash2 reads `text/output_head`). The NVFP4 QAD 27B's DFlash2 drafter was added this way from the
+Q4/Q5 build (revision 2026-11-27). A drafter trained against another target accepts differently, so
+measure it before you make it a default.
 
 ## Resources, files and inspection
 

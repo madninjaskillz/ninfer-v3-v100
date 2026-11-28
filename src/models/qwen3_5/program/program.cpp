@@ -211,6 +211,11 @@ std::uint64_t Program::checkpoint_recovery_loss(std::span<const CheckpointHandle
     return impl_->checkpoint_recovery_loss(removed, surviving);
 }
 
+PreparedRecoveryLoss
+Program::prepare_checkpoint_recovery_loss(std::span<const CheckpointHandle> retained) const {
+    return impl_->prepare_checkpoint_recovery_loss(retained);
+}
+
 bool Program::valid_checkpoint(CheckpointHandle h) const noexcept {
     return impl_->valid_checkpoint(h);
 }
@@ -476,7 +481,8 @@ std::size_t prepare_vision_overlay(const execution::Parameters& parameters, Devi
             "embedding, proposal head and MTP or drafter weights provide " +
             mib(pool->evictable_tail_bytes()) +
             "; lower --vision-max-merged, use --vision-residency resident, or drop a flag that "
-            "shrinks those weights (--embedding-q4/q6, --lm-head-q4/q6)");
+            "shrinks or moves those weights (--embedding-q4/q6, --lm-head-q4/q6, "
+            "--hot-embedding-rows)");
     }
     if (!pool->mirror_captured()) { pool->capture_window_mirror(window, device.transfer_stream); }
     return pool->window_capacity_bytes();

@@ -569,15 +569,16 @@ does not use the Qwen3.5 frontend, Program contract or scheduler.
   - grafts and LoRA adapters other than the two opt-in forms of [Adapters](#adapters-opt-in-uncensoring)
     (a `'+'` combination of grafts too);
   - video;
-  - output constraints (grammar, JSON schema) and `tool_choice` required or named;
+  - `tool_choice` required or named;
+  - an output constraint with custom stops, raw output or preserved special tokens (as the Qwen models refuse it);
   - logprobs;
   - a prompt that leaves no room for one output token (token counting still reports its length);
   - a stop token id outside the vocabulary.
-- Tool calls are free generation: the default `tool_constraints` (`basic`) is not enforced, since the route has
-  no grammar engine (output constraints are refused for the same reason). A call's name and arguments are what
-  the model wrote; malformed JSON stays content. `parallel_tool_calls: false` ends the request at the first
+- Tool calls are free generation: the default `tool_constraints` (`basic`) is not enforced. A call's name and
+  arguments are what the model wrote; malformed JSON stays content. `parallel_tool_calls: false` ends the request at the first
   complete call (finish reason stop token, as the model's end token would).
 - A server without `--vision` binds and uploads no vision tower, and one without `--spec dspark` no drafter.
+- Output constraints (JSON object and schema, GBNF, choice, regex): see [Output constraints](#output-constraints).
 
 **Output.** Control tokens switch the channel, as `tokenizer_config.json`'s `response_template` describes:
 
@@ -647,9 +648,11 @@ run first, then the range over repeated or ABBA legs:
 | Decode, `--spec dspark`, 12 chats | 94.35 tokens/s | 93.36-94.35 over four legs (greedy, 300 tokens) |
 | Decode, `--spec dspark`, temperature 0.8 | 83.47 tokens/s | 83.37-83.47 (see "Sampled requests") |
 | Decode, plain | 78.83 tokens/s | 78.45-78.83 on the 12 chats; 74.90-74.92 sampled at 0.8 |
-| Prefill (`--max-context 131072`, chunk 2048) | 1,930 tokens/s at 7,979 tokens, TTFT 4.1 s | 1,578-1,629 at 1,098 (TTFT 0.67-0.70 s); 1,895-1,896 at 9,798 (5.2 s); 1,244 at 100,107 (80.5 s). With DSpark and vision on: 1,558-1,621, 1,900, 1,866-1,867 and 1,232 |
-| Prefill (`--max-context 262144 --spec dspark --vision`, both adapters loaded, the default chunk 2048; 2026-11-22, branch `perf/inkling2-host-snapshots`) | 1,868 tokens/s at 7,979 tokens, TTFT 4.27 s | 1,865-1,868 at 7,979; 1,566-1,671 at 1,098 (0.66-0.70 s, the first request after startup the slowest); 1,613 at 34,701 (21.5 s); 1,219 at 100,107 (82.1 s). Before the snapshots moved to the host the engine picked chunk 256 here: 699-703, 782-786, 739-743 and 629-632 (see "Context with DSpark and vision") |
-| Second turn of a chat (prefix reuse, same server) | TTFT 1.10 s at 7,977 tokens, 6,144 reused | against 4.26 s cold; 1.51 s against 21.4 s at 34,699 tokens (32,768 reused); the output equals the cold request's. The restore copies 198 MiB host to device in 62 ms |
+| Decode, 12 chats at 262,144 (200 W; master `dc867300`, 2026-11-23) | 94.37 tokens/s DSpark, 78.04 plain | `--max-context 262144 --vision --kv-dtype int8 --spec dspark --draft-tokens 3`, both adapters loaded but unused; DSpark 94.32-94.37 over two ABBA legs (61.0% of drafts accepted, 2.387 tokens per round, 78.7-119.8 per chat), plain 78.03-78.04; greedy md5 identical across the four legs |
+| Prefill (200 W, 2026-11-24, `--prefill-cublas`; `--max-context 131072 --prefill-chunk 8192`) | 2,727 tokens/s at 7,974 tokens, TTFT 2.92 s | 2,682-2,727 at 7,974; 2,214-2,227 at 34,674 (15.6 s); 1,575-1,577 at 100,074 (63.5 s). With the BF16-bank experts on cuBLAS: 2,657-2,694, 2,194-2,203, 1,564-1,567. Chunk 4096 (2026-11-23, before the BF16-bank change): 2,360-2,394, 1,996-2,004 and 1,457-1,459 |
+| Prefill (200 W, 2026-11-24, `--prefill-cublas`; `--max-context 131072`, the default chunk 2048) | 2,170 tokens/s at 7,974 tokens, TTFT 3.68 s | 2,153-2,170 at 7,974; 1,954-1,962 at 1,074 (0.55 s); 1,836-1,839 at 34,674 (18.9 s); 1,336-1,339 at 100,074 (74.8 s). With the BF16-bank experts on cuBLAS: 2,052-2,071, 1,799-1,807, 1,761-1,764 and 1,297-1,300. `--no-prefill-cublas` (2026-11-23): 1,885-1,893, 1,703-1,719, 1,637-1,644 and 1,224-1,226 |
+| Prefill (200 W, 2026-11-24, `--prefill-cublas`; `--max-context 262144 --spec dspark --vision`, chunk 2048) | 2,125 tokens/s at 7,974 tokens, TTFT 3.75 s | 2,114-2,125 at 7,974; 1,922-1,930 at 1,074 (0.56 s); 1,803-1,809 at 34,674 (19.2 s); 1,321-1,324 at 100,074 (75.6 s). With the BF16-bank experts on cuBLAS: 2,017-2,033, 1,771-1,779, 1,730-1,734 and 1,283-1,285. `--no-prefill-cublas` (2026-11-23): 1,854-1,860, 1,680-1,694, 1,607-1,613 and 1,211-1,212. Before the snapshots moved to the host the engine picked chunk 256 here: 699-703, 782-786, 739-743 and 629-632 (see "Context with DSpark and vision"). Chunks 4096 and 8192 do not fit here with FP16 KV |
+| Second turn of a chat (prefix reuse, same server; 200 W, 262,144 with DSpark, vision and `--kv-dtype int8`) | TTFT 1.03 s at 7,988 tokens, 6,144 reused (chunk 2048) | against 3.93 s cold; chunk 4096: 1.77 s (4,096 reused) against 3.38 s; chunk 8192: 3.04 s (nothing reused). With FP16 KV at chunk 2048: 1.02 s against 3.89 s. At 250 W: 1.51 s against 21.4 s at 34,699 tokens (32,768 reused); the output equals the cold request's. The restore copies 198 MiB host to device in 62 ms |
 | Decode after a long prompt (128 tokens, summarize) | 91.2 tokens/s, DSpark at 7,979 | DSpark 84.9-91.2 at 7,979, 88.0-89.8 at 9,798, 47.4-47.8 at 100,107; plain 71.5, 70.7 and 48.1 |
 | Batched aggregate | 198.2 tokens/s at `--max-concurrency 8` | see "Batched decode" |
 | Image prompt, llama.cpp's `test-1.jpeg` (640 x 488), 230 tokens | TTFT 375 ms (vision and prefill) | 375-398 ms over three requests at 262,144 (382-425 at 131,072); decode 100-105 tokens/s with DSpark |
@@ -668,6 +671,38 @@ tokens/s through the Engine, and the same image at 234 tokens in 0.088 s of visi
   - a greedy chat returns `"content": "Paris"`, with the reasoning in `reasoning_content`;
   - streaming sends reasoning deltas, then content;
   - the image request describes "MEN WALK ON MOON".
+
+## Output constraints
+
+`models/inkling2/frontend/constraint.{h,cpp}`. The shared grammar (`text::GrammarCompiler`, xgrammar, the Qwen
+models' too) works on token text, and Inkling-2's channels are control tokens, which its vocabulary leaves empty
+(forbidden). So `ConstrainedOutput` enforces the turn's frame itself and hands the grammar the answer alone:
+
+```text
+<|message_model|> ( <|content_thinking|> reasoning <|end_message|> <|message_model|> )? <|content_text|>
+answer <|end_message|> <|content_model_end_sampling|>
+```
+
+- The reasoning is any text token (no control token but its `<|end_message|>`), unconstrained, as the Qwen
+  models' reasoning before their close. A thinking budget's injected close is the same path.
+- The answer is the grammar's language; `<|end_message|>` is the grammar's EOS, allowed once the answer is
+  complete. Nothing else is reachable: no tool call (also with tools active, where the Qwen models' JSON modes
+  allow one), no second reasoning message.
+- The grammar compiler is built on the first constrained request (an Engine that never sees one never builds
+  it); each request compiles its constraint in `submit()`, so a bad schema is a request error before it queues.
+- Each token is chosen from the column's logits on the host after `restrict()` sets the disallowed ids to
+  `-inf`. `sample()` is unchanged (one uniform a token), so a constrained greedy request skips the on-device
+  argmax and downloads its column; unconstrained requests run exactly as before.
+- `--spec dspark`: no change. A round's tokens are still chosen one at a time from the target's (now masked)
+  logits and a draft is consumed only when it equals that choice, so the output is plain constrained decoding's;
+  the drafter's proposals are unmasked, so fewer survive.
+- Batched decode (`--max-concurrency > 1`): a constrained row is read on the host as a sampled row is; the others
+  keep the device argmax.
+
+Tests: `ninfer_inkling2_constraint_test` (host only: the frame, the reasoning, the answer grammar, the budget's
+close, a schema, `restrict()`) and `ninfer_inkling2_engine_constraints_test` (real artifact: JSON schema, JSON
+object sampled under a thinking budget, choice; unconstrained requests unchanged around them; batched and DSpark
+give the solo and plain tokens; a custom stop is refused).
 
 ## Adapters (opt-in uncensoring)
 
@@ -870,7 +905,11 @@ to finish (an atomic counter per column and head) merges the blocks' maxima, den
 weighted by e^{m_z - max m}. It applies only once a column can see more than `ops::kSplitMinKeys` (512) keys: below
 that the extra blocks cost more than they save. Decode replays one CUDA graph for positions up to 512 (the single
 block) and another past them (split; its grid is sized for the whole ring, and the blocks past a column's keys return
-at once). The single-block kernel walks
+at once). The choice is made per column, in the kernel: in a call that may split, a column splits only if its own
+one-column call would (it sees more than 512 keys), so a verification that straddles position 512 gives every column
+the bits of the plain step at its position. Before 2026-11-27 such a call split every column, and greedy DSpark output
+could differ from plain decode after position 510 (a 4-column round at 510..513). Low-bit global rings run the
+group kernel for the columns that split and the single-block kernel, in a second launch, for the rest. The single-block kernel walks
 every key of a column in one block (then of 128 threads), so a decode step ran 24 blocks per visit on 80 SMs and
 was latency-bound. At 16K context, 70% of the step was attention.
 
@@ -1056,7 +1095,8 @@ FP32 prefill. Decode and DSpark's verify (at most 17 columns) are the FP32 progr
   - Inputs are FP16 under a power of two per entry.
   - The gate/up kernel applies SiTU and stores the activation in FP16 under one power of two for the call; the down
     kernel scatters each entry's column.
-  - Layers 20-23's BF16 banks take per-expert cuBLAS calls.
+  - Layers 20-23's BF16 banks (either form) take per-expert cuBLAS calls, except with `--prefill-cublas`, where their
+    experts with fewer than 512 entries run on the same kernels (see "cuBLAS prefill").
 - Attention: one pass of flash attention over the FP16 rings. A block takes 32 columns by the 3 heads of a KV group,
   so each staged key and value serves all three heads.
   - Q and the softmax weights are FP16, K and V as stored, and the sums FP32 on WMMA.
@@ -1100,10 +1140,125 @@ Speed on the V100 (2026-11-21), FP16 rings, `NINFER_INKLING2_PREFILL_BENCH`:
 
 (tok/s.) ninfer-all's tensor-core prefill on the same card is about 2,124 tok/s at 2K and 1,589 at 10K.
 
+### cuBLAS prefill (`--prefill-cublas`)
+
+**Lossy like the rest of the tensor-core prefill, on by default in sm_70 builds** (`EngineOptions::prefill_cublas`,
+`kPrefillCublasDefault`; `ProgramLimits::TensorCoreParts::blas` and `blas_experts`). The dense projections above
+were already cuBLAS GEMMs. `--prefill-cublas` moves the rest of the prefill's GEMMs there, in forwards of 64 or more
+columns, and only when the tensor-core prefill is on (`--prefill-math fp32` stays the exact FP32 program;
+`--no-prefill-cublas` restores the kernels below):
+
+- **Loop controllers** (`ops::loop_controller_blas`): `down_c c` and `down_m m` (rank 64) and `[gain; forget] z`
+  are cuBLAS FP32 GEMMs over the BF16 weights widened exactly to FP32, with small kernels for the per-column norms
+  and the `tanh` combine. Same values in, FP32 products, only the order of the sums changes.
+- **Router scores** (`ops::moe_route_sigmoid_topk_blas`): the input norm in the score kernels' order (the same bits
+  as `rmsnorm_fp32`), the logits one cuBLAS FP32 GEMM, then the same top-k selection with the sigmoid formed there.
+- **Hot experts** (`moe_situ_experts_tc`'s `blas_min_entries`): an NVFP4 expert with at least 512 entries in a
+  forward is decoded whole into FP16 (exact: every NVFP4 value is) and multiplied by cuBLAS `GemmEx` with FP32
+  accumulation in batches of up to 1024 entries, its inputs and activation under the kernels' own scales. Experts
+  with fewer stay on the WMMA kernels, which win while an expert's decode is not amortised.
+- **BF16-bank experts** (`ProgramLimits::TensorCoreParts::bank_experts`, `kBankExpertsMin = 512`): layers 20-23's
+  BF16 banks get the same split, the other way round. Before, every one of their experts took the per-expert cuBLAS
+  route, which converts the expert's BF16 rows to FP16 each forward. Now the experts with fewer than 512 entries run
+  on the NVFP4 kernels' BF16 and MXFP8 variants (`expert_gemm_kernel<GateUp, ExpertFormat>`), which decode each row
+  into FP16 tiles under a per-row power of two (`SituExpertBank::row_exponents`, int16, one per row: 1.2 MB a layer, 4.7 MB in all,
+  computed at load by `ops::situ_bank_row_exponents`). Those are the FP16 values the cuBLAS route multiplies, so the
+  two routes differ only in the activation's scale (one power of two per call, as on the NVFP4 layers, against one
+  per entry) and the order of the FP32 sums. The MXFP8 form gives the BF16 form's results bit for bit, exponents
+  and kernels included (`ninfer_inkling2_fp32_ops_test`). The hot experts keep cuBLAS.
+
+**Two cuBLAS handles, on purpose.** The FP16 GEMMs use a handle in `CUBLAS_TENSOR_OP_MATH`. The FP32 GEMMs need
+their own in `CUBLAS_DEFAULT_MATH`: under `TENSOR_OP_MATH` cuBLAS runs single-precision GEMMs as
+`CUBLAS_COMPUTE_32F_FAST_16F`, rounding their inputs to FP16 on the tensor cores whatever compute type the call
+names. On one shared handle the controller came out at 4e-4 and the router weights at 8e-3 from the FP64 oracle,
+against 4e-7 and 1e-7 on the FP32 handle. `ninfer_inkling2_fp32_ops_test` (`test_blas_routes`) holds both routes
+to the FP32 kernels' 2e-6 bound, so merging the handles fails it.
+
+Where the time went before (nsys, V100 at 200 W, 12,288 tokens, chunk 2048; chunk 4096 within a point): the NVFP4
+experts on WMMA 46% (22-26 TFLOPS), attention 17%, the loop controllers and depth mix 12% (the controllers on
+FP32 CUDA cores at about 3 TFLOPS), the layers 20-23 BF16 experts (already cuBLAS) 7%, the dense projections (already
+cuBLAS) 9% with their conversions, the router 4% (about 1.5 TFLOPS). cuBLAS FP32 runs the controller and router
+shapes at 9-12 TFLOPS. A cuBLAS GEMM beats the WMMA kernel on an expert's rows only once the expert has a few
+hundred entries; the threshold sweep (`NINFER_INKLING2_BLAS_EXPERTS`, a measuring knob in the engine and the golden
+test's `NINFER_INKLING2_PREFILL_BENCH`), tok/s over 12,288 tokens (16,384 at chunk 8192), two legs each in ABBA:
+
+| Chunk | TC (`--no-prefill-cublas`) | controllers + router | + experts from 256 | 384 | **512** | 768 | 1024 |
+|---|---|---|---|---|---|---|---|
+| 2048 | 1,851-1,859 | 1,956-1,958 | 1,972-1,973 | - | **2,009-2,010** | - | - |
+| 4096 | 2,029-2,032 | 2,168-2,173 | 2,262 | 2,297-2,298 | **2,310-2,312** | 2,286-2,288 | 2,254-2,257 |
+| 8192 | 2,080-2,084 | 2,239-2,245 | - | 2,503-2,507 | **2,514-2,517** | 2,474-2,476 | - |
+
+Quality, `NINFER_INKLING2_TC_KLD` with chunk 2048 against the FP32 prefill in chunks of 256, FP16 rings, six text
+slices of the repository's docs and sources (65 positions each: after the prompt and 64 teacher-forced decode steps).
+The cuBLAS route stays inside the noise floor of an FP32 reordering (the control row, which reorders only the
+attention's sums), though on this sample its mean sits above the plain tensor-core route's:
+
+| Route | 2K: KLD mean / max | 2K: argmax | 4K: KLD mean / max | 4K: argmax |
+|---|---|---|---|---|
+| Tensor cores, `--no-prefill-cublas` | 3.60e-3 / 6.90e-2 | 380/390 | 4.30e-3 / 7.08e-2 | 377/390 |
+| Tensor cores + cuBLAS | 4.62e-3 / 1.61e-1 | 379/390 | 5.24e-3 / 9.30e-2 | 380/390 |
+| Control: FP32, reordered | 6.00e-3 / 9.09e-1 | 382/390 | 4.32e-3 / 8.65e-2 | 379/390 |
+
+The BF16-bank experts on the kernels, the same six slices re-run on 2026-11-24 in one session
+(`NINFER_INKLING2_BANK_EXPERTS` 0 is the route before, every BF16-bank expert on cuBLAS; 99999 puts all of them on
+the kernels). The three agree to three figures, so the change adds nothing measurable on top of the cuBLAS route.
+That session's cuBLAS-route mean is lower than the table's 4.62e-3 / 5.24e-3 above, from an earlier run; the reason
+was not tracked down, so compare rows within one table:
+
+| BF16-bank experts | 2K: KLD mean / max | 2K: argmax | 4K: KLD mean / max | 4K: argmax |
+|---|---|---|---|---|
+| all on cuBLAS (before) | 4.045e-3 / 1.258e-1 | 377/390 | 4.243e-3 / 7.04e-2 | 378/390 |
+| **under 512 entries on the kernels (default)** | **4.046e-3 / 1.256e-1** | **377/390** | **4.242e-3 / 7.04e-2** | **378/390** |
+| all on the kernels | 4.046e-3 / 1.256e-1 | 377/390 | 4.242e-3 / 7.04e-2 | 378/390 |
+
+Before that change the BF16-bank experts took about 1.7 times as long per visit as the NVFP4 WMMA kernels, because
+the cuBLAS route converts each expert's BF16 rows to FP16 every forward. With the kernels a BF16-bank visit takes
+8.65 ms against the NVFP4 layers' 11.0 ms, down from about 20.5 ms (nsys, chunk 2048, 12,288 tokens). The split
+point, tok/s on the program over the same real text (`NINFER_INKLING2_PREFILL_BENCH`, 12,288 tokens at chunk 2048
+and 16,384 at 8192, two legs each in ABBA):
+
+| Chunk | all on cuBLAS (before) | kernels under 256 | **512** | 1024 | all on the kernels |
+|---|---|---|---|---|---|
+| 2048 | 2,010-2,011 | 2,100-2,102 | **2,107-2,108** | 2,104 | 2,105-2,107 |
+| 8192 | 2,517-2,518 | 2,535-2,536 | **2,541-2,543** | 2,540-2,541 | 2,531-2,533 |
+
+The RTX 3090 keeps `--prefill-cublas` off by default, and with it this route: its tensor-core prefill was never
+measured against the cuBLAS route, so on sm_86 the flag is opt-in.
+
+Through `ninfer-serve` (200 W, ABBA): at 131,072 and the default chunk 2048, 1,810 / 2,069 / 1,763 / 1,298 tok/s at
+1K / 8K / 34K / 100K against 1,719 / 1,893 / 1,644 / 1,226 without the route (+5 / +9 / +7 / +6%); at 262,144 with
+DSpark and vision 1,779 / 2,032 / 1,734 / 1,284 against 1,694 / 1,860 / 1,613 / 1,212 (2026-11-23, before the
+BF16-bank experts moved). The BF16-bank experts on the kernels, measured on 2026-11-24 (200 W, real-text prompts,
+A B B A against `NINFER_INKLING2_BANK_EXPERTS=0`, no thermal throttle, best leg with the range):
+
+| Config | 1K | 8K | 34K | 100K |
+|---|---|---|---|---|
+| 131,072, chunk 2048 | **1,962** (1,954-1,962) against 1,807 (1,799-1,807) | **2,170** (2,153-2,170) against 2,071 | **1,839** (1,836-1,839) against 1,764 | **1,339** (1,336-1,339) against 1,300 |
+| 262,144 with DSpark and vision, chunk 2048 | **1,930** (1,922-1,930) against 1,779 | **2,125** (2,114-2,125) against 2,033 | **1,809** (1,803-1,809) against 1,734 | **1,324** (1,321-1,324) against 1,285 |
+| 131,072, `--prefill-chunk 8192` | - | **2,727** (2,682-2,727) against 2,694 (2,657-2,694) | **2,227** (2,214-2,227) against 2,203 | **1,577** (1,575-1,577) against 1,567 |
+
+That is +8-9% at 1K, +4.5-4.8% at 8K, +4.3% at 34K and +3% at 100K at chunk 2048, and +0.6-1.2% at chunk 8192,
+where most experts are hot and already on cuBLAS.
+
+Workspace: the kernels' FP16 activation lives only between their gate/up and down launches, and the hot experts'
+buffers reuse its bytes (`moe_situ_experts_tc_workspace_bytes` takes the larger of the two). Chunk 2048 needs 463
+MiB (454 with every BF16-bank expert on cuBLAS) and chunk 8192 1,746 (1,710). Without that reuse the route needed 499
+MiB at chunk 2048, which pushed 262,144 with DSpark and vision down to chunk 1024. With it that configuration keeps
+chunk 2048 with 288 MiB free (296 before).
+
 The engine picks the widest chunk of 2048, 1024, 512 and 256 whose programs (with the drafter and the vision tower
 when they are on) fit beside `--max-context`, leaving 256 MiB free. It logs the choice and the free memory at
-startup. `--prefill-chunk N` sets the chunk instead. At 262,144 with DSpark and vision chunk 2048 leaves 302 MiB
-free, the prefix-reuse snapshots being in host memory (see "Context with DSpark and vision").
+startup. `--prefill-chunk N` sets the chunk instead. At 262,144 with DSpark and vision chunk 2048 leaves 288 MiB
+free (2026-11-24), the prefix-reuse snapshots being in host memory (see "Context with DSpark and vision").
+
+The automatic choice stops at 2048 on purpose. A wider chunk prefills a long prompt faster (with the cuBLAS route
+at 131,072, 200 W: 2,170 / 2,727 tok/s at 8K for chunk 2048 / 8192 and 1,839 / 2,227 at 34K; chunk 4096 gave
+2,360-2,394 and 2,004 before the BF16-bank experts moved), but prefix reuse resumes only at multiples of the chunk: a chat's second turn at 8K (262,144 with
+DSpark, vision and `int8` KV) answers in 1.03 s at 2048, 1.77 s at 4096 and 3.04 s at 8192, which reuses nothing
+below 8,192. `--prefill-chunk 4096` or `8192` is the setting for long single-shot prompts. Their workspaces (872 MiB before the BF16-bank change, and
+1,746 MiB) do not fit at 262,144 with DSpark, vision and FP16 KV (startup runs out of memory); with
+`--kv-dtype int8` they left 2,350 and 1,368 MiB free there before that change, with the Q8 head and the whole drafter
+window.
 
 ## GGUF mapping (Unsloth `unsloth/Inkling-2-Mini-GGUF`)
 
@@ -1235,7 +1390,7 @@ Sizes are rough engineer-days for a person or agent who knows the codebase, incl
 | 2. Converter | `inkling2_gguf` recipe writes the artifact: C++ format registry for `ggml_nvfp4` and the new records, per-expert scales, padded vocab, tokenizer and chat resources. Reader test on the real file | 2-3 |
 | 3. Text MVP, correctness first (done, see "Engine") | Model, config and binding. Program with the 48-visit schedule. New Ops with naive FP32 kernels qualified against the oracles: rel-bias sink attention (decode and prefill), conv streams, MIX, CTRL, clips, sigmoid router, resident NVFP4/Q8_0/BF16 MoE. Linear problem registrations. Tokenizer matcher. Greedy text equals the golden. Done except Q8_0 experts and the Linear registrations (the MVP uses `projection_fp32`), which move to phase 4 | 8-12 |
 | 4. V100 decode performance (in progress; done so far: decode graphs, split and latency-hidden attention, FP16 rings, fused per-entry and expert-major experts, batched decode; 78.8 tok/s plain serve) | Fused decode kernels (MIX, CTRL, conv and norms), expert GEMV for NVFP4 via dp4a, global attention on FP16 KV, CUDA Graph per decode width; measure against the bandwidth floor | 5-8 |
-| 5. Prefill (done: [Tensor-core prefill](#tensor-core-prefill), 1,930 tok/s at 8K) | cuBLAS HMMA for the dense and expert GEMMs (dequantize tiles to FP16), flash prefill with the relative bias and sink (extend the vendored `fattn` like [L]'s banded op) | 4-6 |
+| 5. Prefill (done: [Tensor-core prefill](#tensor-core-prefill) and [cuBLAS prefill](#cublas-prefill---prefill-cublas), 2,170 tok/s at 8K at the default chunk, 2,727 at chunk 8192, 200 W) | cuBLAS HMMA for the dense and expert GEMMs (dequantize tiles to FP16), flash prefill with the relative bias and sink (extend the vendored `fattn` like [L]'s banded op) | 4-6 |
 | 6. DSpark (done, greedy and sampled, adaptive width) | Drafter binding, tap capture at visits 5/23/41/48, Markov chain with the precomputed `W_head Wo`, verify of the full block (8) with `keep()` | 4-6 |
 | 7. Vision (done, correctness first) | mmproj conversion and the ViT (see "Vision tower") | 4-6 |
 | 8. Chat/serving (MVP done) | template, reasoning and tool parsers, effort control (see "Serving") | 2-3 |

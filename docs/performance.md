@@ -17,7 +17,165 @@
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
-## Tesla V100 (`sm_70`): Qwen3.8-Flash-Next MTP draft vocabulary (2026-11-23)
+## Tesla V100 (`sm_70`): flash prompt attention over rk8v4 / rk4v4 KV (2026-11-25)
+
+In a V100 build prompt attention over an `rk8v4` or `rk4v4` cache takes the FP16 tensor-core flash
+route that `int8` KV already took, instead of the emulated FA2 prompt kernel. Qwen3.6-35B-A3B
+(rk4v4), one prompt each, 65,536 context, MTP3 flags, 200 W, ABBA: **3,984 tok/s at 4.2K tokens**
+(3,201 before), 3,866 at 13.4K (2,211), **3,118 at 40.2K** (1,098): ahead of llama.cpp's 2,745 at
+its default batch and 3,280 at `-ub 2048` on this card. Qwen3.8-27B with `--kv-dtype rk4v4`: 1,085
+at 4.2K (927), 904 at 40.2K (403). Decode is unchanged. `NINFER_SM70_FLASH_PACKED_KV=0` keeps the
+old kernel; the RTX 3090 does not build the route. Details:
+[tesla-v100.md](tesla-v100.md#qwen36-35b-a3b).
+
+## Tesla V100 (`sm_70`): Qwen3.6-35B-A3B experts' prefill tiles (2026-11-25)
+
+In a V100 build the 35B-A3B's WMMA expert prefill kernels (routed and shared) take 128-row tiles and
+load the next K step while the current one multiplies. Bit-identical output. One prompt each, 65,536
+context, MTP3 flags, 200 W, ABBA: **3,203 tok/s at 4.2K tokens** (2,840 before), 2,208 at 13.4K
+(2,017), 1,098 at 40.2K (1,050). Details: [tesla-v100.md](tesla-v100.md#qwen36-35b-a3b).
+
+## Tesla V100 (`sm_70`): Qwen3.6-35B-A3B shared expert's prefill on the tensor cores (2026-11-25)
+
+In a V100 build the 35B-A3B prefills the shared expert (Q8 gate/up and down) on FP16 WMMA kernels,
+as the routed experts already were. One prompt each, 65,536 context, MTP3 flags, 200 W, ABBA:
+**2,838 tok/s at 4.2K tokens** (2,409 before), 2,017 at 13.4K (1,796), 1,050 at 40.2K (987), past
+llama.cpp's 2,745 at 4.2K on this card. Decode is unchanged. `NINFER_SM70_MOE_PREFILL_SHARED_HMMA=0`
+keeps the old kernels; the RTX 3090 does not build the route. Details:
+[tesla-v100.md](tesla-v100.md#qwen36-35b-a3b).
+
+## Tesla V100 (`sm_70`): Qwen3.6-35B-A3B DFlash verify attention off the emulated prompt kernel (2026-11-25)
+
+In a V100 build a 35B-A3B verify of 6-16 columns keeps the small-T attention routes at short
+contexts instead of the FA2 prompt kernel (emulated `mma.sync` on Volta). DFlash, rk4v4 KV, 200 W,
+greedy, 300 tokens, ABBA: **K7 319.1 tok/s on structured JSON** (293.3 before), 233.6 code (184.8),
+94.5 story (82.2); K6 251.6 thinking (186.0), 306.4 structured JSON (280.5). Rounds at the same
+acceptance are 8-9% shorter; MTP3 is unchanged. `NINFER_SM70_VERIFY_PROMPT_ATTN=1` restores the
+prompt route; the 27B (24 heads) and the RTX 3090 are unchanged. Details:
+[tesla-v100.md](tesla-v100.md#qwen36-35b-a3b).
+
+## Tesla V100 (`sm_70`): Qwen3.6-35B-A3B verify projections on int8 activations (2026-11-25)
+
+In a V100 build the 35B-A3B's Q8 mixer projections of an MTP3 verify (GDN and attention input and
+output projections) run the int8-activation `dp4a` streaming GEMV under `--verify-a8` (the default)
+instead of the A16 one. MTP3 + draft head, 200 W, greedy, 300 tokens, ABBA: **302.9 tok/s on
+structured JSON** (278.5 before), 253.7 code (241.5), 192.7 conversation (180.7), 191.0 French
+(168.3), 189.5 Chinese (172.2), 172.6 story (160.8), 265.0 thinking (249.7); two requests 197-200
+total (183-188);
+plain decode unchanged at 155. Decode-path KLD at four tokens 3.37e-3 against 2.71e-3 (2.66e-3 for the all-A16 reorder-only control).
+`NINFER_SM70_Q8_VERIFY_A8=0` or `--no-verify-a8` keeps the A16 projections; the RTX 3090 does not
+build the route. Details: [tesla-v100.md](tesla-v100.md#qwen36-35b-a3b).
+
+## Tesla V100 (`sm_70`): Qwen3.6-35B-A3B Q8 projections on cuBLAS prefill (2026-11-25)
+
+In a V100 build the 35B-A3B prefills the Q8 mixer projections (GDN and attention input, both output
+projections) on the cuBLAS FP16 prefill route. One prompt each, 65,536 context, MTP3 flags, 200 W,
+ABBA: **2,411 tok/s at 4.2K tokens** (1,160 before), 1,794 at 13.4K (1,000), 987 at 40.2K (685),
+against llama.cpp's 2,745 at 4.2K on this card. Decode is unchanged.
+`NINFER_SM70_Q8_PREFILL_CUBLAS=0` keeps the old kernels; the RTX 3090 does not admit Q8 to the
+route. Details: [tesla-v100.md](tesla-v100.md#qwen36-35b-a3b).
+
+## Tesla V100 (`sm_70`): Qwen3.6-35B-A3B routed experts' prefill on the tensor cores (2026-11-25)
+
+In a V100 build the 35B-A3B prefills the routed experts' gate/up (Q4) and down (Q5/Q6) prefill GEMMs on FP16 WMMA kernels. One prompt each, 65,536 context, MTP3 flags, 200 W,
+ABBA: **1,160 tok/s at 4.2K tokens** (765 before), 1,000 at 13.4K (710), 685 at 40.2K (536).
+Decode is unchanged. `NINFER_SM70_MOE_PREFILL_HMMA=0` keeps the old kernels; the RTX 3090 does not build the route. Details:
+[tesla-v100.md](tesla-v100.md#qwen36-35b-a3b).
+
+## Tesla V100 (`sm_70`): Qwen3.6-35B-A3B output head on the streaming GEMV (2026-11-25)
+
+In a V100 build the 35B-A3B's Q6 output head (248,320 x 2,048) runs its 1-32-column calls on the
+streaming GEMV (int8-activation `dp4a` passes of eight under `--verify-a8`, the default) instead of
+the emulated `mma.sync` sliced-K kernels: an MTP3 verify's head goes from 4.09 to 0.51 ms. MTP3 + draft
+head, 200 W, greedy, 300 tokens, ABBA: **241.5 tok/s on code** (189.8 before), 236.1 thinking (187.8),
+278.6 structured JSON (221.7), 160.7 story (127.8), 172.2 Chinese (137.0), 168.3 French (133.8);
+plain decode 155 (147); two requests 184-188 total (148-150). Decode-path KLD 2.54e-3 against
+master's 2.49e-3. `NINFER_SM70_Q6_35_STREAM=0` keeps the old head; the RTX 3090 does not build the
+route. Details: [tesla-v100.md](tesla-v100.md#qwen36-35b-a3b).
+
+## Tesla V100 (`sm_70`): Qwen3.8-Flash-Next draft vocabulary from the tokenizer (2026-11-25)
+
+On the V100 the MTP drafter's token list (`--mtp-draft-vocab auto`) is now derived from the model's
+tokenizer at load (90,068 ids: every id below 65,536, the CJK ids below 120,000 and the added tokens)
+instead of read from jesdga's Basalt list (106,056), which stays selectable by path. With the router's
+flags (200 W, greedy, 300 tokens, warm cache, A B B A against master, the same text) decode is
+**129.6 tok/s on code** (126.6 before, 3.90 -> 4.05 tokens a round), **77.2 French** (72.7), 82.6 story
+(82.1), 80.7 Chinese (80.4), 109.3 thinking at budget 150 (104.8). Without the graft and presence
+penalty (Lapilli's settings): 126.0 code (121.7), 84.3 French (79.8), 89.2 story (86.5), 120.0
+thinking at budget 150 (118.5). The French slowdown of the Basalt list is gone. The RTX 3090 keeps the
+full head. Details: [tesla-v100.md](tesla-v100.md#qwen38-flash-next).
+
+## Tesla V100 (`sm_70`): Qwen3.8-27B output head in verifies past eight columns (2026-11-25)
+
+In a V100 build a verify of 9-32 columns (DFlash2 with two requests at once, or `--draft-tokens`
+8-15) runs the 27B's Q6 output head as int8-activation `dp4a` passes of eight columns instead of an
+`mma.sync` kernel emulated on Volta: 2.6 instead of 9.9 ms per 16-column round, with each column's
+logits equal to the head's one-token result. Router flags, `--ngram-draft-tokens 15`, 200 W, ABBA
+against master: **DFlash2 K7 with two requests at once 94.6-96.0 tok/s total** (89.3-90.9), and
+K = 15 on one request code 101.8 (92.4-92.7) and structured JSON 180.8 (164.8-164.9) with the same
+text. Decode-path KLD at a 16-token window 7.0e-4 against 6.2e-4 (the int8 head's class at one to
+eight tokens). MTP3 and one-request DFlash2 K7 are unchanged; `NINFER_SM70_Q6_STREAM_WIDE=0` restores
+the old head, and the RTX 3090 does not build the route. Details: [tesla-v100.md](tesla-v100.md#qwen38-27b).
+
+## Tesla V100 (`sm_70`): Qwen3.8-27B long-context attention on the tensor cores (2026-11-24)
+
+In a V100 build the 27B's small-T attention over the INT8 KV cache (speculative verify, three and four
+columns from 1K keys, and from 6K / 20K keys the two- and one-column calls) runs on the FP16 tensor cores (`mma.m8n8k4`) in one
+launch per layer, where it ran as two-token CUDA-core launches that each re-read the cache. Router
+flags, 256 greedy tokens on PG-19 prompts, 200 W, against master: **MTP3 56.7 tok/s at a
+172,487-token context** (26.4 before) and 69.5 at 42,663 (53.0); DFlash2 K7 34.9 (14.0) and 50.4
+(37.3). An MTP3 round at 172K takes 52 ms instead of 110. Decode-path KLD at 16-32K tokens is the
+same as master's own verify reordering (6.2e-4, 98.8-98.9% the same top-1), so greedy text parts at
+near-ties. `NINFER_SM70_VERIFY_ATTN_HMMA=0` restores the old kernels; the RTX 3090 does not build
+the kernel. Details: [tesla-v100.md](tesla-v100.md#qwen38-27b).
+
+## Tesla V100 (`sm_70`): Qwen3.8-27B DFlash2 drafter on int8 activations (2026-11-24)
+
+In a V100 build the DFlash2 block drafter's own linears (the Q8 attention input, SwiGLU, output and
+down projections at eight columns, and the Q4 proposal head's top-k) run on int8 activations with
+`dp4a` instead of `mma.sync` kernels emulated on Volta: about 9 ms less per K = 7 round. With the
+router's flags, `--draft-tokens 7 --ngram-draft-tokens 15` (200 W, greedy, ABBA against
+`NINFER_DRAFT_A8=0`): **135.5-135.7 tok/s on code** (110.5-111.3 before), 125.0-125.2 thinking
+(102.3-103.0), 176.9-177.0 structured JSON (146.3-146.6), 60.6-60.7 story (52.5-52.8), 68.3 French
+(55.6-56.0); with `--adaptive-draft-tokens 3` 51.2 Chinese (39.7) and 72.9-73.0 French (56.4). The
+target still verifies every draft; acceptance is unchanged on those prompts and greedy text identical
+on code, thinking, Chinese, French and structured output at K = 7 (story and one long reply part at a
+near-tie, as switching DFlash2's window policy on master does).
+MTP3 does not use it and is unchanged. The RTX 3090 does not build the kernel. Details:
+[tesla-v100.md](tesla-v100.md#qwen38-27b).
+
+## Tesla V100 (`sm_70`): Qwen3.8-27B verify on int8 activations (2026-11-24)
+
+`--verify-a8`, the default in a V100 build, runs the 27B's Q4/Q5/Q6 linears at 1-8 tokens on int8
+activations with `dp4a`, so an MTP or DFlash2 verify round costs about a plain step's GEMVs. With the
+router's flags (200 W, greedy, ABBA against master): MTP3 **110.1 tok/s on code** (81.2-82.1 before),
+104.1 thinking (77.2-77.9), 77.0 story (57.0-57.7), 81.4 Chinese (57.2-57.8), 80.7 French (57.2-57.6);
+DFlash2 K7 146.5 on structured JSON (97.3); plain decode 45.0 (42.7-43.0); two requests at once
+122 tok/s in total (74). Lossy at the noise floor: decode-path KLD 7.2e-4 to 7.8e-4 against the FP32
+kernels, 98.9-99.2% the same top-1. The RTX 3090 does not build the kernel and is unchanged. Details:
+[tesla-v100.md](tesla-v100.md#qwen38-27b).
+
+## Tesla V100 (`sm_70`): Qwen3.8-Flash-Next staged GGML verify GEMV (2026-11-24, superseded above)
+
+Flash-Next's GGML dense linears cast their 2-8 verify columns to int8 once per call instead of once
+in every CTA (`sm_70` only, the same output bit for bit; `NINFER_GGML_STAGED=0` turns it off). With
+the router's flags (200 W, greedy, 300 tokens, warm cache, A B B A against the route off) decode is
+**126.7 tok/s on code** (124.6 before), 81.9 story (81.2), 80.4 Chinese (79.5), 72.8 French (72.2) and
+103.4 thinking (100.9); French and thinking vary between runs by more than the change. Without the
+graft and presence penalty: 121.7 code (119.7), 86.4 story (85.6), 83.7 Chinese (83.0). The RTX 3090
+does not compile the route. Details: [tesla-v100.md](tesla-v100.md#qwen38-flash-next).
+
+## Tesla V100 (`sm_70`): Qwen3.8-Flash-Next hyper-connection collapse (2026-11-24, superseded above)
+
+The hyper-connection mixer's up-collapse kernel is cheaper on the V100 (`sm_70` only, the same output
+bit for bit): each MTP round is about 0.3 ms shorter. With the router's flags (200 W, greedy, 300 tokens,
+warm cache, A B B A against master) decode is **124.7 tok/s on code** (123.2 before), 81.3 story (80.7),
+79.6 Chinese (78.9), 72.1 French (71.7) and 101.0 thinking (100.0); French and thinking vary between
+runs by more than the change. Without the graft and presence penalty: 119.7 code (118.7), 85.8 story
+(84.8), 83.0 Chinese (82.4). The RTX 3090 keeps the previous kernel. Details:
+[tesla-v100.md](tesla-v100.md#qwen38-flash-next).
+
+## Tesla V100 (`sm_70`): Qwen3.8-Flash-Next MTP draft vocabulary (2026-11-23, superseded above)
 
 On the V100 (200 W, x4 eGPU), `run-v100.sh` now serves Flash-Next with up to seven MTP drafts and a
 reduced draft head (`--mtp-draft-vocab`: jesdga's Basalt token list, downloaded at install, 106,056 of
@@ -27,6 +185,214 @@ before), 100.3 thinking (97.1), 80.5 story (80.1) and 78.8 Chinese (78.6). **Fre
 3090 is unchanged. Details: [tesla-v100.md](tesla-v100.md#qwen38-flash-next).
 
 ## RTX 3090 (`sm_86`) findings — this fork
+
+### Qwen3.8-27B: four-session verify attention fills the 3090's waves (2026-11-26)
+
+With two or more sequences in one MTP verify, the INT8-family small-T attention chose its split
+count from CTA targets tuned for a 170-SM card. On the 3090 these kernels run two CTAs per SM (164
+per wave), so four 27B sequences past 79,360 keys got 21 splits: 336 CTAs, two full waves and 8 CTAs
+in a third. Above 8,198 keys a multi-row launch now takes the smallest split count, at or above the
+page limit, that keeps its waves at least 97% full (30 splits for four sequences at 80K). The fp8,
+nvfp4 and k8v4 kernels take the same rule, with their resident CTAs per SM read from the CUDA
+occupancy API once per device. One sequence, windows of 8,198 keys or fewer and the V100 build keep
+the old rule.
+
+**Op bench** (`ninfer_causal_softmax_attention_bench`, d256-h24-kv4, append, 4 columns, graph,
+exact envelope, ABBA in one lock hold, WSL build): four `rk4v4` sequences take 1,374 µs a call at
+79,872 keys against 1,710 (-19.6%), -19.3% at 81,920, -8.6% at 98,304 and -6.6% at 131,072. One
+sequence is unchanged (within ±3%).
+
+The same bench for the other quantised caches (two, three and four sequences, 16K-131K keys in 8K
+steps, ABBA): no cell got slower beyond noise (worst +0.4%), and the old rule's cliffs are gone.
+
+| cache | 2 sequences | 3 sequences | 4 sequences |
+|---|---|---|---|
+| fp8 | -28% at 81,920, -20% at 122,880 | -28% at 24,576 and 49,152, -20% at 81,920 | -24% at 40,960, -14% at 81,920 |
+| nvfp4 | -1% to -5% | -18% at 114,688 | -20% at 81,920, -13% at 122,880 |
+| k8v4 | -29% at 81,920, -21% at 122,880 | -28% at 49,152, -21% at 81,920 | -25% at 40,960, -15% at 81,920 |
+
+**Four concurrent agent sessions**: the workload, flags and machine of the next section (four
+75-84K-token sessions, ~95% cached follow-ups, 1,700 tokens out each, MTP3, `rk4v4`, the
+`NINFER_CONCURRENCY=4` launcher flags). Windows 11, 315 W limit, ABBA in one lock hold, throttle
+reasons power cap only:
+
+| Build | batch | aggregate | worst wait for a first token |
+|---|---:|---:|---:|
+| before (#642) | 59.4 / 59.6 s | 114.6 / 114.1 tok/s | 13.5 / 13.6 s |
+| **this change** | **56.7 / 56.9 s** | **119.9 / 119.5 tok/s** | 13.4 / 13.4 s |
+
+That is +4.6% aggregate and 2.7 s off each four-session batch. Against the one-context pool of the
+earlier launcher (98.7 tok/s, 68.9 s) the four sessions now finish 21% faster in aggregate.
+
+### Qwen3.8-27B: hot embedding rows and a shared KV pool for long agent sessions (2026-11-26)
+
+Two launcher changes, measured on the desktop RTX 3090 (Windows 11, the desktop holding 1.4-1.9 GiB)
+with `rk4v4` KV, vision in overlay residency and the 8 GiB Host context budget:
+
+- **`--hot-embedding-rows 8192`** in every `qwen38-27b` profile except `none` (below; `qwen38-27b-qad` stores a Q8 embedding the option does not take). The Q4 token embedding
+  (644 MiB) moves to pinned RAM and only its first 8,192 rows (21 MiB) stay in VRAM, so 622 MiB more
+  goes to the KV cache. The output is the same bit for bit (a greedy chat answer byte-identical with
+  and without it, MTP and DFlash2). `NINFER_HOT_EMBEDDING_ROWS=0` turns it off.
+- **Shared pool at three or more MTP lanes** (`NINFER_SPEC=mtp NINFER_CONCURRENCY=3` or more): each
+  request is capped at 131,072 tokens and the lanes' pool is sized to the card (`--kv-capacity auto
+  --device-state-slots 0`) instead of being one context.
+
+**Speed: neutral.** Same binary, flag off against on, interleaved, two runs each (WSL build):
+
+| Workload | off (tok/s) | on (tok/s) |
+|---|---|---|
+| DFlash2 launcher settings, 8 chat prompts, C1 | 129.38 / 129.77 | 129.84 / 129.89 |
+| DFlash2, 98,362-token prompt, 512 out | 91.68 / 91.54 | 91.77 / 91.68 |
+
+Acceptance was identical (39.37%, 3.757 tokens a round) and the long prompt's output identical.
+
+**Four concurrent agent sessions** (the target workload): four sessions of 75-84K tokens,
+follow-ups ~95% prefix-cached with 2.5-5.8K new tokens, 1,700 tokens out each, greedy, MTP3,
+`rk4v4`, prefill chunk 2048, 8 GiB Host context budget, `--max-concurrency 4`. Best clean run first:
+the Windows build of this branch on Windows 11, 315 W power limit, throttle reasons power cap only,
+two runs:
+
+| Launcher at `NINFER_CONCURRENCY=4` | KV pool | running at once | worst wait for a first token | batch | aggregate |
+|---|---:|---|---:|---:|---:|
+| before (`--max-context 212992 --kv-capacity 212992 --fit-context 32768`) | 212,992 | 2 of 4 | 41.0 s | 68.9 s | 98.7 tok/s |
+| **now** (`--max-context 131072 --kv-capacity auto --device-state-slots 0 --hot-embedding-rows 8192`) | 330,240 | **4 of 4** | **13.4 / 13.8 s** | **59.4 / 59.4 s** | **114.5 / 114.4 tok/s** |
+
+That is +16% aggregate decode, a batch 14% shorter and the worst first-token wait down from 41 s to
+about 14 s; each session decoded at 41-52 tok/s. The pool started with 931.8 / 927.8 MiB free and
+nothing spilled to system RAM. The "before" row was measured in the earlier session below.
+
+How the pool grows, step by step (the WSL build beside the same Windows desktop, one run each):
+
+| Configuration | KV pool | running at once | worst wait for a first token | batch | aggregate |
+|---|---:|---|---|---:|---:|
+| `--max-context 212992 --kv-capacity 212992 --fit-context 32768` | 212,992 | 2 of 4 | 34-41 s (two waiting) | 68.9 s | 98.7 tok/s |
+| `--max-context 131072 --kv-capacity auto` | 279,488 | 3 of 4 | 47 s (one waiting) | 70.3 s | 96.8 tok/s |
+| same + `--device-state-slots 0` | 296,000 | 3 of 4 | not run | not run | not run |
+| same + `--hot-embedding-rows 8192` | 328,512 | 4 of 4 | 13.7 s | 63.2 s | 107.7 tok/s |
+
+The automatic pool started with 932 MiB free. An explicit `--kv-capacity 335,872` (200 MiB free at
+startup) or 344,064 made Windows page VRAM to system RAM and decode collapsed to 1-5 tok/s aggregate,
+so the launcher keeps the automatic sizing's margin rather than a larger fixed pool.
+
+**Startup contexts with the new profiles** (Windows build of this branch, `ninfer-serve` started
+with each profile's exact flags; each line is one start):
+
+| Profile | hot rows off | hot rows on |
+|---|---|---|
+| `mtp`, two lanes, 262,144 | starts, 1.17 GiB free | starts, 1.90 GiB free |
+| `mtp`, three lanes, shared pool | | pool 337,728 tokens, 718 MiB free |
+| `mtp`, four lanes, shared pool | | pool 328,256 tokens, 592 MiB free (a later start: 330,240, 932 MiB; WSL build: 326,528, 800 MiB) |
+| `dflash2` as the launcher starts it (188,416, `--fit-context 32768`) | fitted to 182,272, 1.10 GiB free | starts at 188,416, 1.61 GiB free |
+| `dflash2`, one lane, explicit 188,416 | refused (5.30 GB available, 5.62 needed) | starts, 1.48 GiB free |
+| `dflash2`, explicit 196,608 | refused | refused once (5.45 GB available, 5.76 needed), started once (1.48 GiB free) |
+| `dflash2`, explicit 204,800 | | started once, 1.24 GiB free |
+| `dflash2`, explicit 212,992 to 237,568 | | refused |
+
+The DFlash2 edge moves with the desktop: the memory available at startup varied by about 250 MB
+between starts, which is why 196,608 and 204,800 each started once after a refusal. The launcher
+keeps its 188,416 ceiling: with the hot rows it started there every time (three starts, 1.48-1.61
+GiB free), while without them it was refused at 188,416 explicitly and fitted down to 182,272 (it
+started with 721 MiB free on 2026-10-02, before the desktop held as much). 196,608 is not yet a
+dependable default on this desktop.
+
+Two findings left open:
+
+- **`--fit-context` undersizes on this Windows desktop.** Asked for 262,144, the DFlash2 profile
+  fitted 99,328 tokens without the hot rows and 137,216 with them, and then reported 1.86 and 1.80 GiB
+  still free; under WSL on the same card it fitted 157,696 and 241,664 (1.35 GiB and 358 MiB free).
+  The free memory it measures before sizing is lower, and noisier, than what is free once the
+  server runs. Not caused by this change; not yet investigated.
+- **`none` keeps the whole embedding in VRAM.** Without speculation, the overlay Vision window
+  borrows from the output head and the embedding alone: with the hot rows that tail is 960 MiB, less
+  than the 1,056 MiB one encode window needs, and startup refuses. The `none` profile therefore
+  leaves the flag off; with `NINFER_VISION=off` it can be set by hand.
+
+The 27B output is unchanged by either change; one 64-token greedy request per start decoded at the
+same speed with and without the hot rows (DFlash2 199-201 tok/s, MTP 147-148 tok/s; single requests,
+not a speed measurement).
+
+### Qwen3.8-27B verify attention: conflict-free P tile (2026-11-26)
+
+The small-T attention that verifies drafted tokens over the INT8-family caches (INT8 G64, rk8v4,
+`rk4v4`) stages its FP16 softmax probabilities in a shared-memory tile that every consumer warp reads
+back with `ldmatrix` for the PV MMA. The tile's swizzle XOR-ed the 16-byte chunk with `row & 3`; a
+32-key row is half a 128-byte bank line, so rows r and r+4 still shared banks and every P load and
+store ran 2-way conflicted. Nsight Compute put that at about 30% of the kernel's shared-memory
+wavefronts (`rk4v4`, 8 columns, 98K keys). The chunk now takes `(row >> 1) & 3` for 32-key tiles
+and `row & 7` for 64-key tiles, so each 8-row `ldmatrix` phase reads eight distinct bank groups.
+
+Op level (`ninfer_causal_softmax_attention_bench`, 27B geometry, CUDA graph, ABBA medians of four,
+RTX 3090 under WSL): 8 columns over 98K / 131K keys 433 → 385 / 575 → 509 µs on `rk4v4` (−11%) and
+410 → 359 / 545 → 482 µs on INT8 (−12%); 16 columns −8% (`rk4v4`) and −15% (INT8); 4 columns (MTP3)
+−4% (`rk4v4`) and −10% (INT8). No case got slower and no ranges overlapped.
+
+End to end (`ninfer-serve`, the launcher's DFlash2 settings, Windows, 315 W, interleaved A/B on the
+same card in one session): the 98K-token prompt decodes at 92.9-93.0 tok/s against 90.6-91.0 before
+(+2.3%, identical output), code at short context is unchanged (189.5-189.6 against 189.2-189.6).
+Measured alone afterwards it gave 93.8-94.0 tok/s at 98K, the figure in the comparison below.
+Tests: `ninfer_softmax_attention_test` (default, `--dflash2-only`, `--long-split-pages-only`) pass.
+
+### Qwen3.8-27B against the best published RTX 3090 figures (2026-11-26)
+
+![Qwen3.8-27B on one RTX 3090: ashalliants/ninfer-3090 against the best published figures](assets/rtx3090-qwen38-27b.svg)
+
+How NInfer compares with the fastest figure any other engine publishes for Qwen3.8-27B at about four
+bits on one RTX 3090. No other engine was re-run here: every competitor figure is its author's own,
+from a different machine, quant, prompt set and power limit, so the ratios are indicative. The chart
+is generated by `python tools/docs/v100_charts.py --data tools/docs/rtx3090_charts.json`.
+
+| Workload | NInfer | Best other published figure | Ratio |
+|---|---:|---:|---:|
+| Code, one request | **194.6 tok/s** | 140 (open-jet megakernel) | **1.39x** |
+| File rewrite (the answer copies the prompt), one request | **384.4 tok/s** | 381 (syv-ai, answers that quote the prompt, 25K context) | 1.01x |
+| Chat, one request, syv-ai's eight prompts, greedy | **133.2 tok/s** | 131.2 (syv-ai HyperQwen, greedy; 127 at its default sampling) | 1.02x |
+| No drafts, one request | **47.7 tok/s** | 42.9 (open-jet); llama.cpp 41.5 | 1.11x |
+| 98K-token context, one request | 94.0 tok/s | **95.9** (open-jet) | **0.98x** |
+| Eight requests at once, syv-ai's prompts | **421.4 tok/s** | 407.3 (syv-ai single-user mode, MTP) | 1.03x |
+| Prefill, about 1K tokens | **2,367 tok/s** (1.2K) | 1,940 (syv-ai, 1K) | 1.22x |
+| Prefill, about 10K tokens | **2,908 tok/s** (9.8K) | 2,488 (club-3090 #1053, engine not named) | 1.17x |
+
+**Where we lose.** At 98K tokens of context open-jet reports 95.9 tok/s against our 94.0. syv-ai's
+batch mode reports about 1,035 tok/s at 64 requests; NInfer serves one to eight.
+
+**Our runs.** One RTX 3090 (24 GB, PCIe Gen4 x16) under Windows 11 at a **315 W** power limit, CUDA
+12.8, a Release build of master `178d3b5e` (the 98K row with the small-T P-tile fix above), the
+published 27B artifact (17.0 GiB). The clock-throttle
+reasons were sampled every 2 s throughout: power cap only, with one software-thermal sample at 58-59
+°C while a server shut down between runs, never during a request. Everything goes through
+`ninfer-serve` and `tools/bench/run_chat_decode.py` (greedy, thinking off, no prefix reuse) except
+plain decode, which is `ninfer_bench --weights <artifact> -n 128 --kv-dtype int8 --max-ctx 8192 -r 5
+--warmup 1` (46.7 tok/s with `rk4v4`). Single-request runs use the launcher's default 27B settings:
+DFlash2 K7 with the draft head and n-gram copies (`--ngram-draft-tokens 15`), `rk4v4` KV,
+`--gdn-state-fp16 --prefill-cublas --prefill-chunk 4096`. Each set ran twice; the table gives the
+better run, the other is within 0.6% unless listed.
+
+| Set | Prompts | Result (both runs) |
+|---|---|---|
+| Code | six code-writing prompts (Python, C++, TypeScript, Rust, Go), 1,024 tokens each | 194.6 / 193.8 tok/s, 64.5% of drafts accepted, 5.56 tokens per round |
+| File rewrite | two "return this file with an edit" prompts on `tools/bench/` scripts, 1,024 tokens each | 384.4 / 381.8 tok/s, 94.3% accepted |
+| Chat | syv-ai's eight thinking-off prompts (`bench/prompts_real.jsonl`), 1,024 tokens | 133.2 / 132.4 tok/s, 3.76 tokens per round |
+| 98K context | this repository's `docs/` (98,362 tokens) plus one of two questions, 512 tokens out, `--max-context 131072` | 94.0 / 93.8 tok/s with the small-T P-tile fix (93.9 / 93.1 before it); prefill 1,838-1,899 tok/s |
+| Four / eight requests | syv-ai's prompts; MTP3, INT8 KV and the launcher's `c8` settings (8K context per request, 16K pool) | C4 320.3 / 317.9, C8 421.4 / 415.6 tok/s aggregate (C × 1000 / mean TPOT); DFlash2 at C4: 263.6 / 256.8 |
+| Prefill | the same `docs/` text cut to 1.2K and 9.8K tokens | 2,298-2,420 and 2,748-2,914 tok/s per request (server-side prefill time) |
+
+INT8 KV does not fit 98K beside the DFlash2 drafter (it needs 0.7 GB more than the card has left),
+which is why the 27B launcher defaults to `rk4v4`. With `rk4v4` the one-request figures are a little
+lower than INT8's at short context (chat 133.2 here against 136.9 with INT8 in an earlier session).
+
+**Their figures.** Searched 2026-11-26: GitHub, Hugging Face, Reddit, the club-3090 discussions and
+blogs. Each was taken as published and not re-run.
+
+| Engine | Source | Hardware and quant | Figures used | Caveats |
+|---|---|---|---|---|
+| syv-ai HyperQwen (patched vLLM 0.33) | [README](https://github.com/syv-ai/HyperQwen) and [benchmarks](https://github.com/syv-ai/HyperQwen/blob/main/docs/benchmarks.md) | RTX 3090 capped at 250 W; W4A16 AutoRound plus int8 Marlin layers | chat 127 (default sampling), 131.2 greedy, 121.8 with DFlash2; 407.3 at eight requests (MTP); about 1,035 at 64 in batch mode; prefill 1,850-1,940 at 1K; 78.5 at 100K, 84.7 at 66K; 381 on answers that quote the prompt at 25K | Its card was shared with training jobs, and its harness drops the first run. Its comparison with NInfer used our MTP3 figure from a short, thinking-on run (71 tok/s), not DFlash2. |
+| open-jet megakernel | [repo](https://github.com/L-Forster/open-jet/tree/master/megakernel) (2026-11-17) and the [r/LocalLLaMA post](https://www.reddit.com/r/LocalLLaMA/comments/1x37q7b/update_qwen_38_27b_140_toks_on_single_rtx_3090/) (about 2026-10-11) | RTX 3090, power not stated; Unsloth Q4_K_M | 140 on code (4 drafts); 42.9 without drafts; 95.9 at 98K (7 drafts); 121.2 on short prompts (temperature 1.0, thinking on) | Its runs varied (135 and 139, then about 106 tok/s); its llama.cpp baseline used another prompt set. |
+| llama.cpp | [thc1006](https://hackmd.io/@thc1006/qwen3-8-27b-speculative-decoding-rtx-3090) (2026-08-29) | RTX 3090 at 420 W; Unsloth UD-Q4_K_XL | 41.55 without drafts at 8K; 66.39 with MTP (2 drafts); 63.13 with DFlash (4 drafts) | Its MTP output was not byte-identical to greedy decoding. |
+| unnamed (club-3090 [#1053](https://github.com/noonghunna/club-3090/discussions/1053)) | one user's report, 2026-09-20 | RTX 3090; W4A8, DFlash2, 131K context | 192.1 on code, 110.4 on prose; prefill 2,488 at 10K | One run and the engine is not named, so the code figure is listed but not charted. |
+
+Not charted: an SGLang page claiming 75 tok/s with INT4 AWQ (no method, and the page has red flags);
+ik_llama.cpp's "80 tps coding" (anecdotal, no version); Lapilli, which targets the V100 only. No
+credible single-3090 figures turned up for ExLlamaV3, TensorRT-LLM, MLC or Aphrodite.
 
 ### Inkling-2-Mini on the RTX 3090 (2026-11-23)
 

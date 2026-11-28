@@ -70,6 +70,12 @@ ninfer_add_op_test(ninfer_ggml_mma_emulation_test NEEDS_SOURCE_DIR
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ggml_mma_emulation.cpp"
   LIBRARIES ninfer_core)
 
+# Host-only: NINFER_NO_COOPERATIVE_KERNELS, the opt-out of cooperative (grid-sync) schedules for
+# profiling under nsys on sm_70 (ops/common/cooperative_kernels.h).
+ninfer_add_op_test(ninfer_cooperative_kernels_env_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_cooperative_kernels_env.cpp"
+  LIBRARIES ninfer_core)
+
 # Host-only: the GatedDeltaNet head map in the FP64 oracle. The tiled map (value head h reads key
 # head h % Hqk, Qwen3.8-Flash-Next) on 16 q/k heads equals, bit for bit, the blocked map on q/k
 # tiled to one head per value head.
@@ -399,3 +405,28 @@ ninfer_add_op_test(ninfer_vit_fp32_ops_test
 ninfer_add_op_test(ninfer_inkling2_adapters_ops_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling2_adapters_ops.cpp"
   LIBRARIES ninfer_ops)
+
+# sm_70: DFlash2's drafter Ops on the int8-activation route (ops/linear/common/draft_a8.h), each
+# suite inside a ScopedDraftA8 at the stream_a8 allowance (tests/ops/op_tester.h).
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
+  foreach(suite linear_topk linear_dynamic_grouped_conv_add linear_swiglu_q8_a16)
+    add_test(NAME ninfer_${suite}_draft_a8_test COMMAND ninfer_tests ninfer_${suite}_test)
+    set_tests_properties(ninfer_${suite}_draft_a8_test PROPERTIES
+      ENVIRONMENT "NINFER_TEST_DRAFT_A8=1" SKIP_RETURN_CODE 77)
+  endforeach()
+  add_test(NAME ninfer_attn_input_proj_draft_a8_test
+    COMMAND ninfer_tests ninfer_attn_input_proj_test --dflash2-only)
+  set_tests_properties(ninfer_attn_input_proj_draft_a8_test PROPERTIES
+    ENVIRONMENT "NINFER_TEST_DRAFT_A8=1" SKIP_RETURN_CODE 77)
+endif()
+
+# sm_70: the int8-activation streaming GEMV forced on for the NVFP4 projections' decode widths
+# (Nvfp4StreamFormat), and every other format these suites run, at the stream_a8 allowance.
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
+  foreach(test ninfer_attn_input_proj_test ninfer_gdn_input_proj_test
+               ninfer_gdn_input_proj_conv_snapshot_test ninfer_gdn_input_proj_conv_record_test)
+    add_test(NAME ${test}_stream_a8 COMMAND ninfer_tests ${test})
+    set_tests_properties(${test}_stream_a8 PROPERTIES
+      ENVIRONMENT "NINFER_STREAM_DP4A=1" SKIP_RETURN_CODE 77)
+  endforeach()
+endif()

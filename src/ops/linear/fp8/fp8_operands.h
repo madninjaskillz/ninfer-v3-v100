@@ -12,6 +12,8 @@ struct Fp8A16Operands {
     const std::uint8_t* codes;
     const __nv_bfloat16* scales;
     int rows, k, tokens;
+    // A QPN-prepacked (Volta) weight: only ops/volta_dense reads its codes.
+    bool prepacked = false;
 };
 
 struct Fp8A8Operands {
@@ -28,7 +30,8 @@ inline Fp8A16Operands fp8_a16_operands(const Tensor& x, const Weight& w) {
             static_cast<const __nv_bfloat16*>(w.scales),
             w.n,
             w.k,
-            x.ne[1]};
+            x.ne[1],
+            w.layout == QuantLayout::VoltaQpnPrepacked};
 }
 
 inline Fp8A8Operands fp8_a8_operands(const Weight& w, Fp8A8Workspace x, int tokens) {

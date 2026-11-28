@@ -5,7 +5,7 @@
 [![Host checks](https://github.com/ashalliants/ninfer-3090/actions/workflows/host-checks.yml/badge.svg)](https://github.com/ashalliants/ninfer-3090/actions/workflows/host-checks.yml)
 [![Stars](https://img.shields.io/github/stars/ashalliants/ninfer-3090?style=flat&color=2a78d6)](https://github.com/ashalliants/ninfer-3090/stargazers)
 [![Downloads](https://img.shields.io/github/downloads/ashalliants/ninfer-3090/total?color=2a78d6)](https://github.com/ashalliants/ninfer-3090/releases)
-[![Decode, one RTX 3090](https://img.shields.io/badge/decode-140%20tok%2Fs%20(DFlash2)-2a78d6)](#performance-on-an-rtx-3090)
+[![Decode, one RTX 3090](https://img.shields.io/badge/decode-195%20tok%2Fs%20on%20code%20(DFlash2)-2a78d6)](#performance-on-an-rtx-3090)
 [![Models on Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20models-WarlaxZ-2a78d6)](https://huggingface.co/WarlaxZ)
 [![Fit calculator: try it live](https://img.shields.io/badge/fit%20calculator-try%20it%20live-2a78d6)](https://ashalliants.github.io/ninfer-3090/config-calculator.html)
 
@@ -18,6 +18,23 @@ different machine and prompt set, so read the ratio as indicative. The measureme
 **[Download](https://github.com/ashalliants/ninfer-3090/releases/latest)** · [Quick start](#quick-start) · [Models](#models) · [Benchmarks](#performance-on-an-rtx-3090) · [Documentation](docs/README.md) · [Hugging Face](https://huggingface.co/WarlaxZ)
 
 ![NInfer-3090 throughput on one RTX 3090](docs/assets/perf-banner.svg)
+
+**On one RTX 3090, ahead of every other engine's published Qwen3.8-27B figure but one:**
+194.6 tok/s on code against open-jet's 140 (1.39x), 133.2 on chat against syv-ai HyperQwen's 131.2,
+47.7 without speculation against 42.9, 421 tok/s at eight requests against 407, and 1.2x the prefill
+speed. The loss: at 98K tokens of context we decode 94.0 tok/s against open-jet's 95.9. Their figures
+are their own, from other machines; sources and conditions:
+[RTX 3090 comparison](docs/performance.md#qwen38-27b-against-the-best-published-rtx-3090-figures-2026-11-26).
+
+[![Qwen3.8-27B on one RTX 3090: ashalliants/ninfer-3090 against the best published figures, per workload](docs/assets/rtx3090-qwen38-27b.svg)](docs/performance.md#qwen38-27b-against-the-best-published-rtx-3090-figures-2026-11-26)
+
+**Also first class on a 32 GB Tesla V100**, where it is faster than the next-best engine we could run
+or find on the same card for every model it serves: 1.34x llama.cpp's decode on Qwen3.6-35B-A3B,
+1.21x Lapilli's on Qwen3.8-27B (1.38x prefill), 1.02x Lapilli's on Flash-Next, and 1.34x the
+fastest reported Inkling-2-Mini decode (Strata's). Per-model charts, the losses and every source:
+[Tesla V100 comparison](docs/tesla-v100.md#comparison-charts).
+
+[![Tesla V100 32 GB: ashalliants/ninfer-3090's speed-up over the next-best engine on the same card, per model, for decode and prefill](docs/assets/v100-headline.svg)](docs/tesla-v100.md#comparison-charts)
 
 **Run a 27B model at about 140 tokens per second on one gaming GPU.** NInfer-3090 is a local LLM
 server with a drop-in OpenAI and Anthropic API, so Claude Code, Codex, Cursor, Cline and other
@@ -57,9 +74,10 @@ Inkling-2-Mini runs on the RTX 3090 as well, on Windows and Linux, with 137,216 
 >   sampled request draws the same tokens plain sampling draws under the same seed, on every DSpark request
 >   measured ([model card](model-cards/Inkling-2-Mini-NInfer-V100/README.md)). Unsloth's DSpark notes for llama.cpp
 >   say its greedy output with the drafter "is not guaranteed to be bit identical to a run without it".
-> - **Faster on the same card.** On one Tesla V100 32 GB, NInfer decodes **78.8 tok/s** plain and **93-94 tok/s** with
->   DSpark (12-chat average; **120.7** on maths), and prefills **1,930 tok/s** at 8K (1,868 with DSpark and images at
->   the full 262,144-token context). The other published V100 port, Csavoldi's Inkling port onto Lapilli
+> - **Faster on the same card.** On one Tesla V100 32 GB at 200 W, NInfer decodes **94.3 tok/s** with DSpark and
+>   **78.0** plain (12-chat averages at the full 262,144-token context with images and INT8 KV; **120.7** on maths at
+>   250 W), and prefills **2,727 tok/s** at 8K with `--prefill-chunk 8192` (131,072 context), 2,170 at the default
+>   chunk (2,125 with DSpark and images at the full 262,144). The other published V100 port, Csavoldi's Inkling port onto Lapilli
 >   ([report](https://github.com/chris83-dev/lapilli-v100/blob/f9b7dd093a9ff018bc68f177f81a1d27d3ffec91/docs/community/inkling2-mini.md),
 >   official NVFP4 experts), reports 69 tok/s writing without a drafter (its DSpark kernels need sm_120a) and 850
 >   tok/s reading a short prompt. Those figures are theirs, from a different machine and prompts, so read the
@@ -72,18 +90,23 @@ Decode is one stream unless the column says otherwise.
 
 | Model | Card | Max context | Prefill | Decode, one stream | Decode, all lanes |
 |---|---|---:|---:|---:|---:|
-| **Qwen3.8-27B** (dense) | RTX 3090 | **262,144** | **3,222 tok/s** at 4K | **140 tok/s** (DFlash2) | **477 tok/s** at C8 (MTP3) |
+| **Qwen3.8-27B** (dense) | RTX 3090 | **262,144** | **3,222 tok/s** at 4K | **194.6 tok/s** on code, 133 on chat, 94.0 at 98K context (DFlash2 + n-gram copies, 315 W); 140 on chat in an earlier session | **477 tok/s** at C8 (MTP3; 421 at 315 W) |
 | Qwen3.6-35B-A3B (MoE) | RTX 3090 | 262,144, shared by 3 lanes | 8,848 tok/s at 4K | 313 tok/s (MTP3 + draft head) | 453 tok/s at C6 (MTP3) |
 | Ternary Bonsai 2 27B | RTX 3090 | **262,144** (with DFlash2, 9.6 GiB free) | 2.8-2.9K tok/s | 88-90 plain; **238** mean over 12 chats, 372 maths (DFlash2, 7 drafts, Windows; 235 and 364 under WSL); 74 after a 245K-token document | **573 tok/s** at C8 (MTP3; 572.5 under WSL) |
 | Qwen3.8-Flash-Next (preview, Windows) | RTX 3090 | 32K default | 2,345-2,422 tok/s at 4K-128K | 108-113 tok/s (MTP), 78-81 plain | ~115 tok/s at C2 (MTP; 103-125, Linux) |
-| **Qwen3.8-27B** | Tesla V100 32 GB | 262,144 | ~1,020 tok/s at 4.4K | 76-86 tok/s (MTP3); 47.9 at 40K and 25.0 at 162K context (200 W) | 79 tok/s at C2 (MTP3) |
-| Qwen3.8-Flash-Next | Tesla V100 32 GB | 262,144 | ~990 tok/s at 3.8K (250 W) | **123 tok/s** (MTP7 + draft vocabulary, code); 100 thinking, 79-81 story and Chinese, 72 French (200 W); flat from 10K to 221K context | |
+| **Qwen3.8-27B** | Tesla V100 32 GB | 262,144 | ~1,020 tok/s at 4.4K | **147 tok/s** on code (DFlash2 K7 + n-gram 15, 200 W, master `d309f3d8`); 116.5 thinking and 190 on structured JSON (DFlash2); 72-79 story, Chinese and French (MTP3); **69.5 at 43K and 56.7 at 172K context** (MTP3; 53.0 and 26.4 before) | **122 tok/s** at C2 (MTP3, 200 W); 95 with DFlash2 K7 (90 before) |
+| **Qwen3.8-27B, NVIDIA NVFP4 QAD** (new: higher accuracy) | Tesla V100 32 GB | **262,144**, two lanes, with vision | 746 tok/s at 3.8K; 204 at 22 tokens (one request, `ninfer`) | **90 tok/s** on code, 59 story (MTP3, served, 200 W); 40.6 plain (one request, `ninfer`) | |
+| Qwen3.8-Flash-Next | Tesla V100 32 GB | 262,144 | ~990 tok/s at 3.8K (250 W) | **129.6 tok/s** (MTP7 + draft vocabulary, code); 103-106 thinking, 82-83 story, 81 Chinese, 77 French (200 W); flat from 10K to 221K context | |
+| Qwen3.6-35B-A3B (MoE) | Tesla V100 32 GB | 65,536 tested | **3,984 tok/s** at 4.2K, 3,118 at 40.2K (200 W) | **253.7 tok/s** on code, 265 thinking, 303 structured JSON, 172.6-192.7 story, Chinese, French and conversation (MTP3 + draft head, 200 W); **319 structured JSON** with DFlash K7; 155 plain | 197-200 tok/s at C2 (MTP3, story + code) |
 | **Inkling-2-Mini** (new) | RTX 3090 | **137,216** plain, 89,088 with DSpark and vision; **262,144** with both on `--kv-dtype rk4v4` (lossy, opt-in) | **2,421 tok/s** at 8.4K, 65,536 context with vision (Windows; 2,410 under WSL); 2,416 at 1.2K | **104 tok/s** plain (12 chats, WSL; 101.8 on Windows); 115.5 best with DSpark (code) | **282 tok/s** at C8 (plain, WSL; 277 on Windows) |
-| **Inkling-2-Mini** (new) | Tesla V100 32 GB | **262,144** with DSpark and vision | **1,930 tok/s** at 8K, 131,072 context (1,629 at 1K, 1,244 at 100K); 1,868 at 8K at the full 262,144 with DSpark and vision | **120.7 tok/s** (DSpark, maths); 93-94 average over 12 chats, 78.8 plain | **198 tok/s** at C8 (plain) |
+| **Inkling-2-Mini** (new) | Tesla V100 32 GB | **262,144** with DSpark and vision | **2,727 tok/s** at 8K, 131,072 context, `--prefill-chunk 8192` (200 W); 2,170 at the default chunk (1,962 at 1K, 1,339 at 100K); 2,125 at 8K at the full 262,144 with DSpark and vision | **120.7 tok/s** (DSpark, maths, 250 W); 94.3 average over 12 chats, 78.0 plain (262,144 with vision, INT8 KV, 200 W) | **198 tok/s** at C8 (plain) |
 
-RTX 3090 rows use the Linux launcher defaults (`rk4v4` KV) unless marked Windows. The V100 was
+RTX 3090 rows use the Linux launcher defaults (`rk4v4` KV) unless marked Windows. The 27B's code,
+chat, 98K-context and 315 W C8 figures were measured on 2026-11-26 under Windows at a 315 W limit
+(master `178d3b5e`; the 98K figure with the small-T P-tile fix, [conditions](docs/performance.md#qwen38-27b-against-the-best-published-rtx-3090-figures-2026-11-26));
+its 477 at C8 on 2026-10-02 at the stock 350 W. The V100 was
 measured over a 3.3 GB/s eGPU link (PCIe Gen3 x4) on a 59 GiB host: Qwen rows on 2026-11-18 (the
-two-lane figure 2026-11-20; Flash-Next decode re-measured 2026-11-23 on master `61b3e032c` at 200 W with the router's flags; [conditions](docs/tesla-v100.md#qwen38-flash-next)), Inkling-2-Mini on 2026-11-22 (master `dad1623b`, 250 W limit). Inkling-2-Mini on the RTX 3090:
+two-lane figure 2026-11-20; the 27B's single-stream decode re-measured 2026-11-25 at 200 W on master `d309f3d8` (the comparison-chart run) and its plain and two-lane figures 2026-11-24, with `--verify-a8` and the int8-activation DFlash2 drafter, both the default in a V100 build, [conditions](docs/tesla-v100.md#qwen38-27b); Flash-Next decode re-measured 2026-11-25 at 200 W with the router's flags, with the MTP draft vocabulary now derived from the tokenizer; [conditions](docs/tesla-v100.md#qwen38-flash-next); Qwen3.6-35B-A3B on 2026-11-25 at 200 W, [conditions](docs/tesla-v100.md#qwen36-35b-a3b)), Inkling-2-Mini on 2026-11-22 (master `dad1623b`, 250 W limit; the 12-chat decode figures re-measured 2026-11-23 at 200 W; prefill re-measured 2026-11-24 at 200 W with `--prefill-cublas`, the layers 20-23 experts on the tensor-core kernels). Inkling-2-Mini on the RTX 3090:
 2026-11-23 under WSL and natively on Windows (master `311ad169a`), 315 W limit, its layers 20-23 experts held as their exact MXFP8 re-encoding (the default there).
 Ternary Bonsai 2 27B's context and C8 figures: 2026-11-23, WSL and Windows, 315 W limit
 ([method](docs/performance/bonsai2-27b-rtx3090.md#several-requests-and-context)). Flash-Next's two-lane figure is the median of four runs on a rented Linux RTX 3090 (420 W limit, 2026-11-11;
@@ -91,6 +114,17 @@ Ternary Bonsai 2 27B's context and C8 figures: 2026-11-23, WSL and Windows, 315 
 A blank cell has not been measured.
 Full methods: [RTX 3090 benchmarks](#performance-on-an-rtx-3090), [V100 guide](docs/tesla-v100.md),
 [Inkling-2-Mini spec](docs/maintainer/inkling2-model.md).
+
+**Two Qwen3.8-27B builds, so you can pick.** `qwen38-27b` (the default) is this fork's own Q4/Q5
+conversion and the fastest. `qwen38-27b-qad` is [NVIDIA's quantization-aware-distilled NVFP4
+checkpoint](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4-QAD), which NVIDIA trained to match the
+BF16 model (within half a point on GPQA Diamond, IFBench and MMMU Pro by NVIDIA's own evaluation),
+and it reads closer to full precision than the default here too (lower perplexity on every domain
+measured). It is slower: served on a Tesla V100 with MTP3 it decodes 90 tok/s on code and 59 on
+prose against the default's 110 and 77 with MTP3, and it has no DFlash2 for the default's faster
+code decode. Measured on the V100 only so
+far. [Model card](model-cards/Qwen3.8-27B-NVFP4-QAD-NInfer-V100/README.md) ·
+[V100 numbers](docs/tesla-v100.md#qwen38-27b-nvidias-nvfp4-qad-checkpoint)
 
 **Qwen3.8-Flash-Next (preview, Windows)** runs on the same card too: a 512-expert MoE at 2 bits per
 weight with its experts pinned in host RAM, at **1.15-1.18x Strata's plain decode** and
@@ -139,7 +173,8 @@ requests are not guaranteed.
 **You do not need to build anything.** Prebuilt archives for Windows x64 and Linux x64 are on
 [the latest release](https://github.com/ashalliants/ninfer-3090/releases/latest), each with
 `ninfer-serve`, the CLI, the benchmark tool, every launcher and, on Windows, the DLLs. Both
-platforms need an RTX 3090 or 3090 Ti and a recent NVIDIA driver.
+platforms need an RTX 3090 or 3090 Ti and a recent NVIDIA driver. A **Tesla V100 32 GB** has its own
+Linux archive (below).
 
 **Windows 11** — download `ninfer-rtx3090-windows-x64-*.zip`, unzip it, and from that folder:
 
@@ -159,11 +194,25 @@ tar -xzf ninfer-rtx3090-linux-x64-*.tar.gz && cd ninfer-rtx3090-linux-x64-*/
 ./run.sh qwen38-27b                      # one user, 262,144 tokens (headless), DFlash2 + draft head, vision
 ```
 
+**Tesla V100 32 GB (Linux)** — download `ninfer-v100-linux-x64-*.tar.gz` (the 3090 archives do not start on a V100),
+unpack it, and use its V100 launcher, which listens on the network, so set `NINFER_API_KEY` first:
+
+```bash
+tar -xzf ninfer-v100-linux-x64-*.tar.gz && cd ninfer-v100-linux-x64-*/
+./download-model.sh qwen38-27b           # ~19 GB, resumable
+NINFER_API_KEY=<a secret> ./run-v100.sh qwen38-27b   # MTP3 with INT8 KV, 262,144 tokens; also qwen38-flash-next, qwen36-35b-a3b
+```
+
+For NVIDIA's higher-accuracy NVFP4 QAD build of the same 27B (slower decode), use `qwen38-27b-qad` in
+both commands.
+
+[V100 guide](docs/tesla-v100.md) for Flash-Next, Inkling-2-Mini and the measurements.
+
 Then point your harness at `http://127.0.0.1:8080/v1`. It is an OpenAI-compatible endpoint (the
 Anthropic Messages API is served too), so anything that speaks `/v1/chat/completions` works; leave
 the API key blank.
 
-The downloaders fetch `qwen38-27b`, `qwen36-35b-a3b` or `qwen36-27b`. Each pins a HuggingFace
+The downloaders fetch `qwen38-27b`, `qwen38-27b-qad`, `qwen36-35b-a3b` or `qwen36-27b`. Each pins a HuggingFace
 revision, stages under a revision-scoped name so a resume can only ever continue the same artifact,
 and verifies size and SHA-256 before promoting it.
 
@@ -176,6 +225,7 @@ The platform guides cover GPU checks, Docker, native builds and model mounts:
 |---|---|
 | `run qwen38-27b` | **Recommended.** Qwen3.8-27B, one user, DFlash2, cuBLAS prefill; 188K on Windows, 262K headless |
 | `NINFER_SPEC=mtp` + `run qwen38-27b` | Qwen3.8-27B at the full 262K with two lanes, MTP3 instead of DFlash2 |
+| `run qwen38-27b-qad` | NVIDIA's NVFP4 QAD build of Qwen3.8-27B: closer to full precision, slower decode; MTP3, two lanes, 262K (preview: measured on the V100, not yet on the RTX 3090) |
 | `run qwen36-35b-a3b` | Qwen3.6-35B-A3B, MTP3, cuBLAS prefill, vision; 213K with two lanes on Windows, 262K with three on Linux |
 | `run qwen38-27b int8` | Reference profile: one user, INT8 KV (the quality default), 64K context |
 | `run qwen38-27b c8` | Reference profile: eight lanes at 8K, highest aggregate throughput |
@@ -285,13 +335,22 @@ DFlash2 round and runs it while a request's drafts are mostly rejected. See
 [the CLI guide](docs/cli.md#adaptive-draft-window).
 
 `NINFER_SPEC=mtp` swaps to `--spec mtp --draft-tokens 3` and `--prefill-chunk 2048`, which runs
-the full 262,144 tokens with two lanes sharing the pool:
+the full 262,144 tokens with two lanes sharing the pool. From three lanes (`NINFER_CONCURRENCY=3` or
+more) it caps each request at 131,072 tokens instead and sizes the lanes' shared pool to the card
+(`--kv-capacity auto --device-state-slots 0`): four long agent sessions then run at once rather than
+two: 119.9 tok/s aggregate against 98.7 (+21%), and the worst first-token wait 13 s instead of 41 s.
+
+Every `qwen38-27b` profile except `none` (not `qwen38-27b-qad`, whose token embedding is Q8) keeps only the token embedding's first 8,192 rows in VRAM
+(`--hot-embedding-rows 8192`; the rest is read from pinned RAM): the same output bit for bit, no
+measured speed change, and 622 MiB more for the KV cache. `NINFER_HOT_EMBEDDING_ROWS=0` turns it
+off. Measurements are in [performance](docs/performance.md#qwen38-27b-hot-embedding-rows-and-a-shared-kv-pool-for-long-agent-sessions-2026-11-26).
 
 | Profile | lanes | context | KV | measured beside a desktop |
 |---|---|---|---|---|
-| **`tuned`** (default, DFlash2), Windows | 1 | 188,416 | rk4v4 | starts with 721 MiB spare; 196,608 refused |
+| **`tuned`** (default, DFlash2), Windows | 1 | 188,416 | rk4v4 | starts with 1.48-1.61 GiB spare (2026-11-26, desktop holding 1.5 GiB); without the hot embedding rows it fitted to 182,272 that day; 196,608 started once in two tries |
 | `tuned` (default, DFlash2), Linux | 1 | 262,144 | rk4v4 | headless extrapolation; fitted to the free memory if it does not fit |
-| `NINFER_SPEC=mtp` | 2 | 262,144 | rk4v4 | 23.4 of 24.5 GiB used |
+| `NINFER_SPEC=mtp` | 2 | 262,144 | rk4v4 | starts with 1.90 GiB free on Windows (1.17 GiB without the hot embedding rows, 2026-11-26) |
+| `NINFER_SPEC=mtp NINFER_CONCURRENCY=4` | 4 | 131,072 each, pool sized to the card | rk4v4 | pool 330,240 tokens on Windows, 932 MiB free (2026-11-26): four 75-84K-token agent sessions all run at once, 119.9 tok/s aggregate against 98.7 with the old one-context pool |
 | `int8` | 1 | 65,536 | int8 | 2.85 GiB left unused |
 
 **Accuracy vs context: the profiles keep plain `rk4v4` on purpose.** It is the smallest KV format,
@@ -591,6 +650,7 @@ a 24 GB card and the server can reuse fast CUDA Graphs instead of rebuilding wor
 | Model | Artifact | Size | Notes |
 |---|---|---:|---|
 | **Qwen3.8-27B** | [pinned v3 artifact](https://huggingface.co/WarlaxZ/Qwen3.8-27B-NInfer-3090/tree/349987303604180bef448d0accbb838b4465d862) | 17.68 GiB | **Recommended.** Validated at C1–C8 with ReplaySSM. This fork's [3090 conversion](model-cards/Qwen3.8-27B-NInfer-3090/README.md): imatrix-weighted encoder, 4-bit embedding, 6-bit head. Carries vision, MTP and the DFlash2 bundle for `--spec dflash2` |
+| **Qwen3.8-27B, NVIDIA NVFP4 QAD** (new) | [pinned v3 artifact](https://huggingface.co/WarlaxZ/Qwen3.8-27B-NVFP4-QAD-NInfer-V100/tree/ca21fddeb4077f717f23505144005901f7339a5f) | 18.99 GiB | **Higher accuracy, slower.** NVIDIA's [quantization-aware-distilled NVFP4/FP8 checkpoint](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4-QAD) imported exactly ([model card](model-cards/Qwen3.8-27B-NVFP4-QAD-NInfer-V100/README.md)), with vision, MTP and the row above's DFlash2 drafter. Lower perplexity than the row above on every domain measured; on a V100 MTP3 decodes 90 tok/s on code against its 110 (DFlash2, `NINFER_SPEC=dflash2`: 116 on code, slower than MTP3 on prose). Measured on the Tesla V100; not yet on the RTX 3090 |
 | Ternary Bonsai 2 27B | [pinned v3 artifact](https://huggingface.co/WarlaxZ/Ternary-Bonsai-2-27B-NInfer-3090/tree/983a9be22f3623f3a2799655741d2a92db86d37d) | 8.87 GiB | Prism ML's ternary Qwen3.8-27B (2.125 bits per weight), this fork's [3090 conversion](model-cards/Ternary-Bonsai-2-27B-NInfer-3090/README.md) with vision, MTP, DFlash2 and a proposal head. 6.7 GiB of weights; on one RTX 3090 about 88-90 tok/s plain and 235 on average over 12 chats with `--spec dflash2 --draft-tokens 7` (250-300 on code and arithmetic), 572 tok/s aggregate at 8 requests with MTP3, the full 262,144-token context, prefill 2.8-2.9k tok/s, quick-corpus perplexity 5.627. Run it with `ninfer` or `ninfer-serve` directly: it has no `run.bat` profile yet |
 | Qwen3.6-35B-A3B | [pinned v3 artifact](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer/tree/ee4495803bc4f8015b8a7e22d4cf9b67de8e27c6) | 21.23 GiB | Carries the DFlash bundle for `--spec dflash` |
 | Qwen3.6-27B | [pinned v3 artifact](https://huggingface.co/neroued/Qwen3.6-27B-NInfer/tree/3e3d9a3951c452c1ca80bd7a2860c7f3bfc5a829) | 16.29 GiB | Supported with more runtime headroom |
@@ -598,7 +658,7 @@ a 24 GB card and the server can reuse fast CUDA Graphs instead of rebuilding wor
 | **Inkling-2-Mini** (new, V100 and RTX 3090) | [pinned v3 artifact](https://huggingface.co/WarlaxZ/Inkling-2-Mini-NInfer-V100/tree/e348ad671599db1db110447b9d9ebfb898070f67) | 22.27 GiB with DSpark and vision | Tesla V100 32 GB (Linux, up to 8 requests at once) or RTX 3090 (measured under WSL and on Windows). This fork's [exact conversion](model-cards/Inkling-2-Mini-NInfer-V100/README.md) of Unsloth's UD-Q8_K_XL GGUF: lossless, unpacking the expert records reproduces every source tensor byte for byte. See [Inkling-2-Mini](#inkling-2-mini-new-v100-and-rtx-3090) |
 | Qwen3.8-Flash-Next, UD-IQ3_XXS (preview) | [pinned v3 artifact](https://huggingface.co/WarlaxZ/Qwen3.8-Flash-Next-UD-IQ3_XXS-NInfer-3090/tree/196f11834dfe4fc21342f0255bcee034a5120ae7) | 53.17 GiB in two files + the 27.13 GiB n-gram volume of the row above | Windows, one request at a time, 64 GB RAM (about 42 GiB available), text only. This fork's [conversion](model-cards/Qwen3.8-Flash-Next-UD-IQ3_XXS-NInfer-3090/README.md) of Unsloth's Dynamic v3.1 UD-IQ3_XXS GGUF with the MTP drafter: lower perplexity than the row above, about half the speed |
 
-`download-model qwen38-27b`, `bonsai2-27b`, `qwen36-35b-a3b`, `qwen36-27b` or `inkling2-mini` (`.bat` on Windows, `.sh` on Linux)
+`download-model qwen38-27b`, `qwen38-27b-qad`, `bonsai2-27b`, `qwen36-35b-a3b`, `qwen36-27b` or `inkling2-mini` (`.bat` on Windows, `.sh` on Linux)
 fetches the pinned revision into `models/` and verifies it. `download-model qwen38-flash-next`
 fetches the Flash-Next model, its second file and the n-gram volume the same way (`qwen38-flash-next-iq3`
 fetches the UD-IQ3_XXS build, which reuses the same volume if it is already there); it asks which folder the volume goes in (`NINFER_NGRAM_DIR` answers in advance), because the volume is
@@ -639,17 +699,23 @@ Responses routes, with streaming, tool calls, reasoning and thinking budgets, an
 `--vision`. Its own trained block drafter, DSpark, speculates on greedy and sampled requests
 (`--spec dspark`); greedy output is plain decoding's, and a sampled request draws plain sampling's tokens
 under the same seed. Measured through `ninfer-serve` on master `dad1623b` (2026-11-22, 250 W limit, PCIe
-Gen3 x4 eGPU):
+Gen3 x4 eGPU) unless a figure says 200 W:
 
 - **Decode:** up to **120.7 tok/s** with DSpark (a maths prompt; code 115.4, lists 99.8, prose 88.2), and
   93.4-94.4 tok/s on average over 12 chat requests against 78.5-78.8 plain. Sampled at temperature 0.8,
-  83.5 against 74.9 plain.
-- **Prefill:** up to 1,930 tok/s (a 7,979-token prompt, TTFT 4.1 s, at `--max-context 131072`, where the
-  engine picks chunk 2048); 1,629 tok/s at 1K (TTFT 0.67 s) and 1,244 at 100K (TTFT 80.5 s). At the full 262,144
-  with DSpark and vision the engine picks chunk 2048 as well: 1,868 tok/s at 8K (TTFT 4.27 s), 1,671 at 1K
-  (0.66 s), 1,613 at 34K (21.5 s) and 1,219 at 100K (82.1 s), against 782, 699, 739 and 629 at the chunk 256 it
-  picked before the prefix-reuse snapshot moved to host memory. A 230-token image prompt answers its first token
-  in 375-398 ms.
+  83.5 against 74.9 plain. Re-measured on master `dc867300` (2026-11-23) at **200 W** in the full serving
+  configuration (`--max-context 262144 --vision --kv-dtype int8`, both adapters loaded but unused): **94.3 tok/s**
+  with DSpark (94.32-94.37 over two legs, 61.0% of drafts accepted) against **78.0** plain (78.03-78.04).
+- **Prefill** (200 W, 2026-11-24, real-text prompts; the `--prefill-cublas` default of a V100 build: the
+  prefill's controllers, router and busiest experts on cuBLAS, and layers 20-23's BF16-bank experts on the
+  tensor-core kernels): up to **2,727 tok/s** (a 7,974-token prompt, TTFT 2.92 s, at
+  `--max-context 131072 --prefill-chunk 8192`); 2,227 at 34K and 1,577 at 100K at that chunk. At the default
+  chunk (2048, which the engine picks) 2,170 tok/s at 8K (TTFT 3.68 s), 1,962 at 1K (0.55 s), 1,839 at 34K and
+  1,339 at 100K (74.8 s). At the full 262,144 with DSpark and vision (chunk 2048): 2,125 tok/s at 8K (TTFT
+  3.75 s), 1,930 at 1K, 1,809 at 34K and 1,324 at 100K. Those are 3-9% above the layers 20-23 experts on cuBLAS
+  (2,071, 1,807, 1,764 and 1,300 at 131,072; 2,033, 1,779, 1,734 and 1,285 at 262,144), and 0.6-1.2% at chunk 8192. A wider chunk prefills a long prompt faster but resumes a chat
+  only at its multiples (see prefix reuse), and with FP16 KV it does not fit beside DSpark and vision at 262,144.
+  A 230-token image prompt answers its first token in 375-398 ms (250 W).
 - **Context:** the full 262,144 tokens with DSpark and vision on. Decode at 100K context runs at 48 tok/s.
 - **Low-bit KV (opt-in, lossy):** `--kv-dtype rk4v4` (or `int8`, `rk8v4`) codes the 8 global KV rings in 4 or 8 bits:
   plain decode **41.1 tok/s at 200K** context against 34.8 (+18%), 53.2 against 47.8 at 100K; it frees 5,952 MiB at
@@ -665,7 +731,9 @@ Gen3 x4 eGPU):
   pixels. The defaults (FP16 KV, tensor-core prefill) differ from it by about as much as reordering FP32 sums.
 - **Prefix reuse:** on by default; a prompt that starts with the same tokens and images resumes from a snapshot
   kept in pinned host memory (236 MiB), and the result reports `reused_prompt_tokens`. A chat's second turn at 8K
-  answers in 1.10 s instead of 4.26 s, at 34K in 1.51 s instead of 21.4 s.
+  answers in 1.03 s instead of 3.93 s (200 W, 262,144 with DSpark, vision and INT8 KV; 6,144 positions reused at the default chunk 2048; 1.77 s at
+  `--prefill-chunk 4096`, 3.04 s at 8192, which reuses nothing below 8,192), at 34K in 1.51 s instead of 21.4 s
+  (250 W).
 - **Not yet:** the context store and host cache tiers, JSON-schema output and logprobs.
 
 **On an RTX 3090** (24 GB) the same artifact runs, measured under WSL on 2026-11-23 (315 W limit). Its layers 20-23
@@ -817,7 +885,15 @@ speculative rows (for example DFlash2 at 61 tok/s) are far below chat speed and 
 Method, the KV-format comparison and the tests run:
 [performance](docs/performance.md#v0160-release-binaries-all-three-models-2026-10-14).
 
-**Against vLLM on the same card.** On the eight thinking-off prompts of
+**Against every other engine's published figures (2026-11-26).** On one RTX 3090 at 315 W, with the
+launcher's settings, NInfer decodes 194.6 tok/s on code (open-jet reports 140), 133.2 on syv-ai's
+eight chat prompts (HyperQwen reports 131.2 greedy), 47.7 without speculation (open-jet 42.9,
+llama.cpp 41.5) and 421 tok/s at eight requests (HyperQwen 407), and prefills 2,367 tok/s at 1.2K
+tokens (HyperQwen 1,940 at 1K). At 98K tokens of context it decodes 94.0 tok/s against open-jet's
+95.9, the one workload where another engine reports more. The other figures are their authors' own;
+chart, method and sources: [RTX 3090 comparison](docs/performance.md#qwen38-27b-against-the-best-published-rtx-3090-figures-2026-11-26).
+
+**Against vLLM on the same card (2026-10-02).** On the eight thinking-off prompts of
 [syv-ai/qwen38-27b-rtx3090](https://github.com/syv-ai/qwen38-27b-rtx3090) with MTP3 and INT8 KV,
 NInfer decodes 118.9 tok/s at C1 and 477 at C8 with the default 27B artifact (2026-10-02;
 upstream's artifact on the same binaries: 112.7 and 482), against the 111-124 and 407.3 that

@@ -6,6 +6,7 @@
 #include "models/qwen3_5/execution/workspace.h"
 
 #include "core/nvtx.h"
+#include "ops/linear/common/draft_a8.h"
 #include "models/qwen3_5/execution/lora.h"
 #include "models/qwen3_5/execution/numeric_tripwire.h"
 #include "ninfer/ops/argmax.h"
@@ -287,6 +288,9 @@ void propose_dflash2_batch(DFlashBatchContext& state, qwen3_5::DFlashDecodeState
                 "DFlash2: fused norm/RoPE requires epsilon=1e-6 and theta=1e7");
         }
 
+        // The drafter's own linears on int8 activations where that is the faster route (sm_70 by
+        // default; NINFER_DRAFT_A8=0 turns it off): the target still verifies every draft.
+        const ops::ScopedDraftA8 draft_a8;
         const int width                = k + 1;
         const int columns              = width * batch;
         const int mask_columns         = k * batch;
@@ -305,7 +309,7 @@ void propose_dflash2_batch(DFlashBatchContext& state, qwen3_5::DFlashDecodeState
         Tensor residual = work.alloc(DType::BF16, {dimension(target.hidden_size), width, batch});
         Tensor flat_residual = residual.view({dimension(target.hidden_size), columns});
         embed_tokens(ids.view({columns}), state.execution.parameters.text.token_embedding,
-                     state.execution.parameters.text.token_embedding_signs, flat_residual, stream);
+                     flat_residual, stream);
         for (std::size_t layer_index = 0; layer_index < weights.layers.size(); ++layer_index) {
             const auto& layer = weights.layers[layer_index];
             nvtx::ScopedRange layer_range(nvtx::Name::DFlashLayer, nvtx::Category::DFlash,
@@ -442,7 +446,7 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_5::DFlashDecodeState& f
         Tensor residual =
             state.execution.work.alloc(DType::BF16, {dimension(target.hidden_size), columns});
         embed_tokens(ids.view({columns}), state.execution.parameters.text.token_embedding,
-                     state.execution.parameters.text.token_embedding_signs, residual,
+                     residual,
                      state.execution.device.stream);
 
         for (int layer = 0; layer < dimension(config.num_hidden_layers); ++layer) {

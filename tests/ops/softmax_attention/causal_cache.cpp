@@ -121,7 +121,8 @@ constexpr ReductionCriterion kAttentionInt8Criterion{
     /*gross_relative_to_max_reference*/ kBf16GrossRelativeFloor,
 };
 
-// sm_70 serves single-sequence INT8 G64 prompts (W >= 17, every width past the verify widths) with
+// sm_70 serves single-sequence INT8-family prompts (INT8 G64, rk8v4 and rk4v4; W >= 17, every width
+// past the verify widths) with
 // llama.cpp's FP16 tensor-core flash attention over keys dequantized to FP16
 // (ops/launcher/gqa_attention_volta_flash.cu), which accumulates P*V in FP16 as llama.cpp does on every tensor-core GPU. That adds rounding that grows
 // with the key count. Measured over every such case here (NINFER_OP_REPORT_STATS=1):
@@ -133,7 +134,8 @@ constexpr ReductionCriterion kAttentionInt8Criterion{
 //
 // The gate below admits that with a margin and stays under kAttentionFp8Criterion's 1.2e-2, the
 // error the FP8 KV profile ships with. Perplexity over the 2,292-token sample moved 6.00650 ->
-// 6.00707.
+// 6.00707. The packed codings (rk8v4, rk4v4) take the same route and gate: the oracle reads the
+// cache's decoded values, so the flash rounding is the same whatever the coding.
 // The narrowest single-sequence INT8 G64 call the sm_70 flash route takes: one past the verify widths.
 [[maybe_unused]] constexpr std::int32_t kVoltaFlashMinimumWidth = 17;
 constexpr ReductionCriterion kAttentionVoltaFlashCriterion{
@@ -237,6 +239,9 @@ struct AttentionCase {
     bool graph_replay = false;
     // Half-width of the uniform V distribution, for the cached rows and the appended ones.
     float v_amplitude = 1.0f;
+    // Cached V rows from this key on are scaled by v_step_gain (0: no step).
+    std::int32_t v_step_key = 0;
+    float v_step_gain       = 1.0f;
 };
 
 enum class MappingPattern { Identity, Offset, Fragmented };
@@ -953,13 +958,30 @@ void encode_rotated_lloyd4_key_row(std::span<const float> source, std::size_t so
     }
 }
 
+// Scales every cached V row from key v_step_key on by v_step_gain (no-op for key 0), rounded back
+// to BF16 like the rest of the fixture, so a split sees its value scales jump mid-split.
+void apply_v_step(const Geometry& geometry, std::int32_t logical_capacity,
+                  std::vector<float>& logical_v, std::int32_t v_step_key, float v_step_gain) {
+    if (v_step_key <= 0) { return; }
+    for (std::int32_t head = 0; head < geometry.kv_heads; ++head) {
+        for (std::int32_t position = v_step_key; position < logical_capacity; ++position) {
+            const std::size_t row = cache_index(geometry, logical_capacity, head, position, 0);
+            for (std::int32_t d = 0; d < kHeadDim; ++d) {
+                logical_v[row + static_cast<std::size_t>(d)] *= v_step_gain;
+            }
+        }
+    }
+    round_to_bf16(logical_v);
+}
+
 // CachePlan overload: covers this fork's four originally-registered profiles, including rk8v4
 // (kPlanRk8v4), which the public KvCacheStorage enum did not distinguish from plain INT8 before
 // this fork added RotatedInt8KeyInt4ValueGroup64. cache.storage is still populated here (from
 // plan) so shared consumers below (DeviceCache, verify_cache) can dispatch on it uniformly
 // regardless of which overload built the HostCache.
 HostCache make_cache(const Geometry& geometry, const CachePlan& plan, std::int32_t max_context,
-                     std::uint32_t seed, float v_amplitude = 1.0f) {
+                     std::uint32_t seed, float v_amplitude = 1.0f, std::int32_t v_step_key = 0,
+                     float v_step_gain = 1.0f) {
     const ops::D256KVCacheProfile profile =
         plan.packed_keys ? ops::d256_kv_cache_profile(KvCacheStorage::RotatedLloyd4KeyInt4Value)
                          : ops::d256_kv_cache_profile(plan.dtype, plan.value_code_dtype);
@@ -968,6 +990,7 @@ HostCache make_cache(const Geometry& geometry, const CachePlan& plan, std::int32
     std::vector<float> logical_k        = make_bf16_values(elements, seed, -0.25f, 0.25f);
     std::vector<float> logical_v =
         make_bf16_values(elements, seed + 1u, -v_amplitude, v_amplitude);
+    apply_v_step(geometry, logical_capacity, logical_v, v_step_key, v_step_gain);
 
     const KvCacheStorage storage = cache_plan_storage(plan);
     HostCache cache{.geometry         = geometry,
@@ -1070,16 +1093,20 @@ HostCache make_cache(const Geometry& geometry, const CachePlan& plan, std::int32
 // (BFloat16/Int8Group64/Fp8E4M3Row256), so DeviceCache/verify_cache work identically whichever
 // overload produced the HostCache; nvfp4/k8v4 never read those fields.
 HostCache make_cache(const Geometry& geometry, KvCacheStorage storage, std::int32_t max_context,
-                     std::uint32_t seed, float v_amplitude = 1.0f) {
+                     std::uint32_t seed, float v_amplitude = 1.0f, std::int32_t v_step_key = 0,
+                     float v_step_gain = 1.0f) {
     if (storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64)
-        return make_cache(geometry, kPlanRk8v4, max_context, seed, v_amplitude);
+        return make_cache(geometry, kPlanRk8v4, max_context, seed, v_amplitude, v_step_key,
+                          v_step_gain);
     if (storage == KvCacheStorage::RotatedLloyd4KeyInt4Value)
-        return make_cache(geometry, kPlanRk4v4, max_context, seed, v_amplitude);
+        return make_cache(geometry, kPlanRk4v4, max_context, seed, v_amplitude, v_step_key,
+                          v_step_gain);
     const std::int32_t logical_capacity = align_up_page(max_context);
     const std::size_t elements          = cache_elements(geometry, logical_capacity);
     std::vector<float> logical_k        = make_bf16_values(elements, seed, -0.25f, 0.25f);
     std::vector<float> logical_v =
         make_bf16_values(elements, seed + 1u, -v_amplitude, v_amplitude);
+    apply_v_step(geometry, logical_capacity, logical_v, v_step_key, v_step_gain);
 
     if (storage == KvCacheStorage::Nvfp4Group16 || storage == KvCacheStorage::Fp8KeyNvfp4Value) {
         HostCache cache{.geometry         = geometry,
@@ -2236,8 +2263,7 @@ const char* cache_name(const CachePlan& plan) {
 ReductionCriterion attention_criterion(const CachePlan& plan);
 ReductionCriterion attention_criterion(const CachePlan& plan, std::int32_t tokens) {
 #if defined(NINFER_SM70)
-    if (plan.dtype == DType::I8 && !plan.packed_keys && !plan.packed_values() &&
-        tokens >= kVoltaFlashMinimumWidth) {
+    if ((plan.dtype == DType::I8 || plan.packed_keys) && tokens >= kVoltaFlashMinimumWidth) {
         return kAttentionVoltaFlashCriterion;
     }
 #endif
@@ -2274,13 +2300,13 @@ const char* cache_name(KvCacheStorage storage) {
     return "unknown";
 }
 
-// The criterion for one call: on sm_70 a single-sequence INT8 G64 call of 17 or more columns runs
+// The criterion for one call: on sm_70 a single-sequence INT8-family call of 17 or more columns runs
 // the flash route (see kAttentionVoltaFlashCriterion); every other call keeps its storage's gate.
 ReductionCriterion attention_criterion(KvCacheStorage storage);
 ReductionCriterion attention_criterion(KvCacheStorage storage, std::int32_t tokens,
                                        std::int32_t batch = 1) {
 #if defined(NINFER_SM70)
-    if (storage == KvCacheStorage::Int8Group64 && batch == 1 && tokens >= kVoltaFlashMinimumWidth) {
+    if (ops::kv_cache_is_int8_family(storage) && batch == 1 && tokens >= kVoltaFlashMinimumWidth) {
         return kAttentionVoltaFlashCriterion;
     }
 #endif
@@ -2503,7 +2529,8 @@ int run_a1_case(const Geometry& geometry, KvCacheStorage storage, const Attentio
                                                    test_case.envelope_max};
 
     const HostCache initial = make_cache(geometry, storage, max_context, test_case.seed + 10u,
-                                         test_case.v_amplitude);
+                                         test_case.v_amplitude, test_case.v_step_key,
+                                         test_case.v_step_gain);
     HostCache expected      = initial;
     append_cache(expected, k, v, positions);
     const std::vector<double> reference =
@@ -3233,6 +3260,15 @@ int run_quantized_batch_cases(KvCacheStorage storage, std::uint32_t seed) {
                                 {7, 0, 5, 2, 6, 1, 4, 3},
                                 MappingPattern::Fragmented,
                                 seed + 3u});
+    // Four MTP3 lanes near 80K keys, one row masked and two far shorter than the envelope: the
+    // multi-row split policy fills the device's waves of this kernel's resident CTAs.
+    failures += run_batch_case(kGeometries[0], storage,
+                               {4,
+                                {79872, 30000, 81000, 9000},
+                                {4, 4, 3, 4},
+                                {2, 0, 3, 1},
+                                MappingPattern::Fragmented,
+                                seed + 4u});
     return failures;
 }
 
@@ -3288,11 +3324,27 @@ int run_batch_cases() {
         kGeometries[1], kPlanRk4v4, {1, {0, 31, 63, 127, 511, 1023, 2047, 4095},
                                      {1, 1, 1, 1, 1, 1, 1, 1}, {7, 0, 5, 2, 6, 1, 4, 3},
                                      MappingPattern::Identity, 509u});
+    // Four MTP3 lanes (B=4, T=4) near 80K keys, one row masked and two far shorter than the
+    // envelope: the multi-row split policy sizes the grid to the device's waves, so each row's
+    // keys spread over a split count no single-row launch uses.
+    failures += run_batch_case(kGeometries[0], kPlanRk4v4,
+                               {4, {79872, 30000, 81000, 9000}, {4, 4, 3, 4}, {2, 0, 3, 1},
+                                MappingPattern::Fragmented, 513u});
     failures += run_case_allowing_arch_skip(
         "causal_softmax_attention FP8 KV cache batched", [&] {
             return run_batch_case(kGeometries[0], kPlanFp8,
                                   {6, {61, 127, 511}, {6, 3, 0}, {2, 0, 1},
                                    MappingPattern::Fragmented, 505u});
+        });
+    failures += run_case_allowing_arch_skip(
+        "causal_softmax_attention FP8 KV cache batched, four lanes near 80K keys", [&] {
+            return run_batch_case(kGeometries[0], kPlanFp8,
+                                  {4,
+                                   {79872, 30000, 81000, 9000},
+                                   {4, 4, 3, 4},
+                                   {2, 0, 3, 1},
+                                   MappingPattern::Fragmented,
+                                   514u});
         });
     return failures;
 }
@@ -3333,6 +3385,83 @@ int run_geometry(const Geometry& geometry) {
             failures +=
                 run_a3_case(geometry, plan, {16, 17, 1025, 404u}, MappingPattern::Identity);
         }
+    }
+    return failures;
+}
+
+// Windows past 41 splits x 4,032 keys. The 27B geometry caps its small-T grid at 41 splits, so
+// from about 168K keys a split used to span more than the kernels' 64-entry shared page-id table
+// (200,000 keys made 77-page splits) and the kernels wrote the extra ids past it. The split
+// policy now steps the split count instead (kCausalSmallTSplitKeys: 82 splits at 200,000 keys).
+// Fragmented pages make a wrong page id visible in the output. Every quantized small-T kernel is
+// covered (INT8 G64 and rk8v4 share one; FP8, NVFP4 and K8V4 have their own), at one, two and four
+// columns, plus two INT8 batch rows (MTP3 lanes, T=4), which share the cap.
+int run_long_split_page_cases() {
+    int failures             = 0;
+    const Geometry& geometry = kGeometries[0];
+    for (const CachePlan& plan : {kPlanInt8, kPlanRk8v4}) {
+        for (int tokens : {1, 2, 4}) {
+            failures += run_a1_case(
+                geometry, plan,
+                {tokens, 200000, static_cast<std::uint32_t>(200000 + tokens), 1201u},
+                MappingPattern::Fragmented);
+        }
+        failures += run_a3_case(geometry, plan, {1, 200000, 200001, 1202u}, MappingPattern::Offset);
+    }
+    failures += run_batch_case(geometry, kPlanInt8,
+                               {4, {200000, 180000}, {4, 4}, {0, 1}, MappingPattern::Fragmented,
+                                1206u});
+    failures += run_case_allowing_arch_skip("causal_softmax_attention FP8 long splits", [&] {
+        return run_a1_case(geometry, kPlanFp8, {1, 200000, 200001, 1203u},
+                           MappingPattern::Fragmented);
+    });
+    failures += run_case_allowing_arch_skip("causal_softmax_attention nvfp4 long splits", [&] {
+        return run_a1_case(geometry, KvCacheStorage::Nvfp4Group16, {1, 200000, 200001, 1204u},
+                           MappingPattern::Fragmented);
+    });
+    failures += run_case_allowing_arch_skip("causal_softmax_attention k8v4 long splits", [&] {
+        return run_a1_case(geometry, KvCacheStorage::Fp8KeyNvfp4Value, {1, 200000, 200001, 1205u},
+                           MappingPattern::Fragmented);
+    });
+    return failures;
+}
+
+// The 27B INT8 G64 shapes around the sm_70 tensor-core small-T kernel (small_t_i8_hmma.cuh), which
+// takes one column from 20,480 keys, two from 6,144, three and four from 1,024 and five to eight at
+// any count: each width above its threshold and the CUDA-core route just below one, with loose and
+// exact envelopes, fragmented pages, a split past 64 pages (167,936+ keys over its splits) and
+// values wide enough to move the kernel's value-scale exponent. Other targets run their own routes
+// on the same cases.
+int run_tensor_core_verify_cases() {
+    int failures            = 0;
+    const Geometry& geometry = kGeometries[0];
+    const AttentionCase append_cases[] = {
+        {1, 24576, 24577, 1101u}, {2, 6144, 6146, 1102u},  {3, 1500, 1503, 1103u},
+        {4, 40000, 40004, 1104u}, {5, 100, 8192, 1105u},   {8, 9000, 9008, 1106u},
+        {5, 3, 8, 1107u},         {8, 170000, 170008, 1108u}, {4, 900, 904, 1110u},
+    };
+    for (const AttentionCase& test_case : append_cases) {
+        failures += run_a1_case(geometry, kPlanInt8, test_case, MappingPattern::Fragmented);
+    }
+    AttentionCase wide_values{4, 6000, 6004, 1109u};
+    wide_values.v_amplitude = 300.0f;
+    failures += run_a1_case(geometry, KvCacheStorage::Int8Group64, wide_values,
+                            MappingPattern::Identity);
+    // Value scales that jump 2^10 up, and 2^10 down, part-way through a split: the kernel's value
+    // exponent must move past both ends of its window and carry the running output across.
+    for (const float gain : {1024.0f, 1.0f / 1024.0f}) {
+        AttentionCase step{4, 6000, 6004, 1114u};
+        step.v_amplitude = gain > 1.0f ? 0.25f : 300.0f;
+        step.v_step_key  = 3010;
+        step.v_step_gain = gain;
+        failures += run_a1_case(geometry, KvCacheStorage::Int8Group64, step,
+                                MappingPattern::Fragmented);
+    }
+    const AttentionCase cached_cases[] = {
+        {1, 30000, 30001, 1111u}, {4, 12000, 12004, 1112u}, {8, 2000, 65536, 1113u},
+    };
+    for (const AttentionCase& test_case : cached_cases) {
+        failures += run_a3_case(geometry, kPlanInt8, test_case, MappingPattern::Offset);
     }
     return failures;
 }
@@ -3789,8 +3918,8 @@ int run_int8_prompt_cases(KvCacheStorage storage) {
                               " masked batch row over 33K envelope");
 
 #if defined(NINFER_SM70)
-        // INT8 G64 prompts run the unsplit flash route on sm_70; the packed profiles still split.
-        if (storage == KvCacheStorage::Int8Group64) { split_launches = std::max(split_launches, 1); }
+        // INT8-family prompts run the unsplit flash route on sm_70.
+        split_launches = std::max(split_launches, 1);
 #endif
         if (split_launches == 0) {
             std::cerr << cache_name(storage) << " prompt cases " << geometry.name
@@ -3867,12 +3996,11 @@ int verify_int8_prompt_split_capacity() {
                             ops::causal_softmax_attention_workspace_capacity_bytes(
                                 op_geometry(geometry), storage, {1, keys}, 1, width, width,
                                 execution);
-                        // On sm_70 an INT8 G64 prompt of 17+ columns runs the flash route, whose
+                        // On sm_70 an INT8-family prompt of 17+ columns runs the flash route, whose
                         // staging holds the visible keys in FP16 (about 6 KB per key), so only
                         // the monotonicity half of the contract applies to it.
 #if defined(NINFER_SM70)
-                        const bool bounded = !(storage == KvCacheStorage::Int8Group64 &&
-                                               width >= kVoltaFlashMinimumWidth);
+                        const bool bounded = width < kVoltaFlashMinimumWidth;
 #else
                         constexpr bool bounded = true;
 #endif
@@ -4184,6 +4312,17 @@ int run_softmax_attention_dflash2_tests() {
     return failures == 0 ? 0 : 1;
 }
 
+// The long-split cases alone, for a quick compute-sanitizer run (--long-split-pages-only).
+int run_softmax_attention_long_split_page_tests() {
+    if (cuda_unavailable()) {
+        std::cout << "SKIP: no usable CUDA device\n";
+        return 77;
+    }
+    const int failures = run_long_split_page_cases();
+    std::cout << (failures == 0 ? "PASS" : "FAIL") << " causal_softmax_attention long splits\n";
+    return failures == 0 ? 0 : 1;
+}
+
 int run_softmax_attention_causal_cache_tests() {
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
@@ -4217,6 +4356,8 @@ int run_softmax_attention_causal_cache_tests() {
     failures += run_bf16_graph_envelope_cases();
     failures += run_bf16_small_prefill_cases();
     failures += run_batch_cases();
+    failures += run_long_split_page_cases();
+    failures += run_tensor_core_verify_cases();
     const std::array<int, 7> prefill_queries{0, 63, 64, 127, 128, 511, 1023};
     for (const auto& geometry : kGeometries)
         failures += run_a1_case(geometry, KvCacheStorage::BFloat16, {1024, 8192, 9216, 951u},

@@ -79,7 +79,7 @@ cat > "$tmp/ninfer-serve" <<'SERVER'
 printf '%s\n' "$@" > "$NINFER_TEST_ARGS"
 SERVER
 chmod +x "$tmp/ninfer-serve"
-touch "$tmp/qwen3_8_27b.ninfer" "$tmp/qwen3_6_35b_a3b.ninfer" "$tmp/qwen4exp-iq2xs.ninfer"
+touch "$tmp/qwen3_8_27b.ninfer" "$tmp/qwen3_8_27b_nvfp4_qad.ninfer" "$tmp/qwen3_6_35b_a3b.ninfer" "$tmp/qwen4exp-iq2xs.ninfer"
 
 # Hermetic fixtures. A developer's shell may already export NINFER_MODEL, NINFER_HOST and friends
 # -- the machine this was written on exports both -- and inheriting them makes every assertion below
@@ -242,18 +242,32 @@ common_tuned=(--host 127.0.0.1 --port 8080 --kv-dtype rk4v4 --gdn-state-fp16 --p
   --host-context-mib 8192 --min-p 0.03 --presence-penalty 0.5)
 recorded="$(record whole_dflash2 -- qwen38-27b)"
 expect_config '27B default' "$recorded" qwen38-27b-tuned-dflash2
-expect_options '27B default' "$recorded" "${common_tuned[@]}" --fit-context 32768 \
+expect_options '27B default' "$recorded" "${common_tuned[@]}" --fit-context 32768 --hot-embedding-rows 8192 \
   --max-concurrency 1 --max-context 262144 --kv-capacity 262144 \
   --spec dflash2 --draft-tokens 7 --lm-head-draft --ngram-draft-tokens 15 --prefill-chunk 4096
 recorded="$(record whole_mtp NINFER_SPEC=mtp -- qwen38-27b)"
 expect_config '27B NINFER_SPEC=mtp' "$recorded" qwen38-27b-tuned-mtp
-expect_options '27B NINFER_SPEC=mtp' "$recorded" "${common_tuned[@]}" --fit-context 32768 \
+expect_options '27B NINFER_SPEC=mtp' "$recorded" "${common_tuned[@]}" --fit-context 32768 --hot-embedding-rows 8192 \
   --max-concurrency 2 --max-context 262144 --kv-capacity 262144 \
   --spec mtp --draft-tokens 3 --lm-head-draft --prefill-chunk 2048
 recorded="$(record whole_none NINFER_SPEC=none -- qwen38-27b)"
 expect_config '27B NINFER_SPEC=none' "$recorded" qwen38-27b-tuned-none
 expect_options '27B NINFER_SPEC=none' "$recorded" "${common_tuned[@]}" --fit-context 32768 \
   --max-concurrency 2 --max-context 262144 --kv-capacity 262144 --prefill-chunk 2048
+recorded="$(record whole_qad -- qwen38-27b-qad)"
+expect_config '27B QAD default' "$recorded" qwen38-27b-qad-tuned-mtp
+expect_options '27B QAD default' "$recorded" "${common_tuned[@]}" --fit-context 32768 \
+  --max-concurrency 2 --max-context 262144 --kv-capacity 262144 \
+  --spec mtp --draft-tokens 3 --lm-head-draft --prefill-chunk 2048
+recorded="$(record whole_qad_dflash2 NINFER_SPEC=dflash2 -- qwen38-27b-qad)"
+expect_config '27B QAD NINFER_SPEC=dflash2' "$recorded" qwen38-27b-qad-tuned-dflash2
+expect_options '27B QAD NINFER_SPEC=dflash2' "$recorded" "${common_tuned[@]}" --fit-context 32768 \
+  --max-concurrency 2 --max-context 262144 --kv-capacity 262144 --ngram-draft-tokens 15 \
+  --spec dflash2 --draft-tokens 7 --lm-head-draft --prefill-chunk 2048
+refuse_flag '27B QAD MTP has no n-gram copies' "$(record whole_qad_mtp_ngram -- qwen38-27b-qad)" \
+  '--ngram-draft-tokens'
+expect_exit 2 '27B QAD NINFER_NGRAM=on with MTP' \
+  clear_env NINFER_NGRAM=on NINFER_MODEL_DIR="$tmp" "$root/run.sh" qwen38-27b-qad
 recorded="$(record whole_35b -- qwen36-35b-a3b)"
 expect_config '35B default' "$recorded" qwen36-35b-a3b-tuned-mtp
 expect_options '35B default' "$recorded" "${common_tuned[@]}" --fit-context 32768 \
@@ -267,13 +281,14 @@ recorded="$(record whole_int8 -- qwen38-27b int8)"
 expect_config '27B int8' "$recorded" qwen38-27b-int8
 expect_options '27B int8' "$recorded" --host 127.0.0.1 --port 8080 \
   --max-context 65536 --kv-capacity 65536 --max-concurrency 1 --max-pending-requests 16 \
-  --pending-timeout-ms 600000 --prefill-chunk 1024 --kv-dtype int8 --spec mtp --draft-tokens 3 --lm-head-draft
+  --pending-timeout-ms 600000 --prefill-chunk 1024 --kv-dtype int8 --spec mtp --draft-tokens 3 --lm-head-draft \
+  --hot-embedding-rows 8192
 recorded="$(record whole_c8 -- qwen38-27b c8)"
 expect_config '27B c8' "$recorded" qwen38-27b-c8
 expect_options '27B c8' "$recorded" --host 127.0.0.1 --port 8080 \
   --max-context 8192 --kv-capacity 16384 --max-concurrency 8 --max-pending-requests 32 \
   --pending-timeout-ms 600000 --prefill-chunk 512 --kv-dtype int8 --spec mtp --draft-tokens 3 --lm-head-draft \
-  --device-state-slots 8 --host-context-mib 8192
+  --device-state-slots 8 --host-context-mib 8192 --hot-embedding-rows 8192
 # The environment's overrides go after --config and win over the file's values; the banner reports
 # the values in force, the file's where nothing overrides them.
 recorded="$(record whole_overrides NINFER_SPEC=mtp NINFER_DRAFT_TOKENS=11 NINFER_CONTEXT=131072 \
@@ -282,9 +297,34 @@ expect_options '27B overrides over the file' "$recorded" --host 127.0.0.1 --port
   --prefill-cublas --max-pending-requests 16 --pending-timeout-ms 600000 --vision --vision-residency overlay \
   --host-context-mib 8192 --min-p 0.03 --presence-penalty 0.5 \
   --max-concurrency 2 --max-context 131072 --kv-capacity 131072 \
-  --kv-dtype rk8v4 --spec mtp --draft-tokens 11 --lm-head-draft --prefill-chunk 1024
+  --kv-dtype rk8v4 --spec mtp --draft-tokens 11 --lm-head-draft --prefill-chunk 1024 --hot-embedding-rows 8192
 refuse_flag '27B NINFER_SPEC=none NINFER_DRAFT_TOKENS=11' \
   "$(record none_draft NINFER_SPEC=none NINFER_DRAFT_TOKENS=11 -- qwen38-27b)" '--draft-tokens'
+# MTP at three or more lanes shares a pool sized to the card: each request capped at 131,072, the
+# pool automatic, no extra device state slots, and no context fit (the server refuses it with auto).
+recorded="$(record whole_mtp_c4 NINFER_SPEC=mtp NINFER_CONCURRENCY=4 -- qwen38-27b)"
+expect_options '27B NINFER_SPEC=mtp at four lanes' "$recorded" "${common_tuned[@]}" --hot-embedding-rows 8192 \
+  --max-concurrency 4 --max-context 131072 --kv-capacity auto --device-state-slots 0 \
+  --spec mtp --draft-tokens 3 --lm-head-draft --prefill-chunk 2048
+expect_flags '27B mtp three lanes' "$(record mtp_c3 NINFER_SPEC=mtp NINFER_CONCURRENCY=3 -- qwen38-27b)" \
+  '--max-context 131072' '--kv-capacity auto' '--device-state-slots 0'
+expect_flags '27B mtp four lanes, own cap and slots' \
+  "$(record mtp_c4_own NINFER_SPEC=mtp NINFER_CONCURRENCY=4 NINFER_CONTEXT=65536 NINFER_DEVICE_STATE_SLOTS=2 -- qwen38-27b)" \
+  '--max-context 65536' '--kv-capacity auto' '--device-state-slots 2'
+refuse_flag '27B DFlash2 four lanes keeps one pool' \
+  "$(record dflash2_c4 NINFER_CONCURRENCY=4 -- qwen38-27b)" '--device-state-slots'
+expect_flags '27B DFlash2 four lanes keeps one pool' \
+  "$(record dflash2_c4_pool NINFER_CONCURRENCY=4 -- qwen38-27b)" '--kv-capacity 262144' '--fit-context 32768'
+# The hot embedding rows are on for every 27B profile, NINFER_HOT_EMBEDDING_ROWS=0 turns them off, and
+# a load-time embedding transcode or several devices turn them off (the server refuses the pair).
+expect_flags '27B NINFER_HOT_EMBEDDING_ROWS=0' \
+  "$(record hot_off NINFER_HOT_EMBEDDING_ROWS=0 -- qwen38-27b)" '--hot-embedding-rows 0'
+expect_flags '27B NINFER_EMBEDDING_Q4=on' \
+  "$(record hot_q4 NINFER_EMBEDDING_Q4=on -- qwen38-27b)" '--embedding-q4' '--hot-embedding-rows 0'
+expect_flags '27B c8 NINFER_EMBEDDING_Q6=on' \
+  "$(record hot_q6 NINFER_EMBEDDING_Q6=on -- qwen38-27b c8)" '--embedding-q6' '--hot-embedding-rows 0'
+expect_flags '27B several NINFER_DEVICES' \
+  "$(record hot_devices NINFER_DEVICES=0,1 -- qwen38-27b)" '--hot-embedding-rows 0'
 banner_of() { # banner_of [NAME=value ...] -- <run.sh arguments>
   local assignments=()
   while [[ "$1" != '--' ]]; do assignments+=("$1"); shift; done
@@ -343,6 +383,9 @@ recorded="$(record none NINFER_SPEC=none -- qwen38-27b)"
 expect_flags '27B NINFER_SPEC=none' "$recorded" '--prefill-cublas --prefill-chunk 2048'
 refuse_flag '27B NINFER_SPEC=none' "$recorded" '--embedding-q4'
 refuse_flag '27B NINFER_SPEC=none' "$recorded" '--spec'
+# Without speculation the overlay Vision window borrows from the output head and the embedding alone,
+# so the none profile keeps the whole embedding in VRAM (with hot rows the window does not fit).
+refuse_flag '27B NINFER_SPEC=none' "$recorded" '--hot-embedding-rows'
 refuse_flag '27B NINFER_SPEC=none' "$recorded" '--lm-head-q6'
 
 # NINFER_ALLOWED_HOST: each comma- or space-separated name becomes one --allowed-host, in every
@@ -435,6 +478,10 @@ refuse_flag '27B int8 NINFER_REASONING_LOOP=stop' \
   "$(record loop_int8 NINFER_REASONING_LOOP=stop -- qwen38-27b int8)" '--reasoning-loop'
 # Flash-Next takes the guard too, and the sampling guard's two overrides only when they are set:
 # its registered presets stay in force by default, unlike the 27B's small-quant defaults.
+# Constrained requests (tools, JSON) speculate by default; NINFER_NO_MTP_CONSTRAINED=on opts out.
+refuse_flag 'Flash-Next constrained MTP default' "$(record fn_constrained_default -- qwen38-flash-next)" '--no-mtp-constrained'
+expect_flags 'Flash-Next NINFER_NO_MTP_CONSTRAINED=on' \
+  "$(record fn_no_constrained NINFER_NO_MTP_CONSTRAINED=on -- qwen38-flash-next)" '--no-mtp-constrained'
 refuse_flag 'Flash-Next reasoning loop unset' "$(record fn_loop_unset -- qwen38-flash-next)" '--reasoning-loop'
 expect_flags 'Flash-Next NINFER_REASONING_LOOP=conclude' \
   "$(record fn_loop_conclude NINFER_REASONING_LOOP=conclude -- qwen38-flash-next)" '--reasoning-loop conclude'
@@ -541,6 +588,8 @@ expect_exit 2 'profile the model lacks' clear_env "${serve_env[@]}" "$root/run.s
 expect_exit 2 'unknown profile' clear_env "${serve_env[@]}" "$root/run.sh" qwen38-27b fastest
 expect_exit 2 'unknown NINFER_SPEC' clear_env "${serve_env[@]}" NINFER_SPEC=bogus "$root/run.sh" qwen38-27b
 expect_exit 2 'unknown NINFER_NGRAM' clear_env "${serve_env[@]}" NINFER_NGRAM=yes "$root/run.sh" qwen38-27b
+expect_exit 2 'NINFER_HOT_EMBEDDING_ROWS with NINFER_EMBEDDING_Q4' clear_env "${serve_env[@]}" \
+  NINFER_HOT_EMBEDDING_ROWS=8192 NINFER_EMBEDDING_Q4=on "$root/run.sh" qwen38-27b
 expect_exit 2 'NINFER_NGRAM=on without DFlash2' clear_env "${serve_env[@]}" NINFER_SPEC=mtp NINFER_NGRAM=on \
   "$root/run.sh" qwen38-27b
 expect_exit 2 'NINFER_NGRAM=on on the 35B' clear_env "${serve_env[@]}" NINFER_NGRAM=on "$root/run.sh" qwen36-35b-a3b
@@ -639,6 +688,21 @@ expect_eq 'a GPU memory refusal does not retry' "$(field --host-context-mib)" '8
 expect_eq 'a GPU memory refusal fails' "$ladder_status" '1'
 [[ "$ladder_out" == *'Close other programs that use the GPU'* ]] || {
   printf 'run.sh gave no advice on a GPU memory refusal:\n%s\n' "$ladder_out" >&2
+  exit 1
+}
+
+# A context the caller chose that does not fit says what to change. The automatic path's
+# "minimum ... reservation" failure uses similar words but is not the caller's choice, so it must not
+# get that advice.
+attempts 0 NINFER_TEST_FAILURE='FATAL server failed during startup | requested Engine runtime reservation requires 2443684608 bytes, but only 2004676608 bytes are available for runtime capacity'
+[[ "$ladder_out" == *'does not fit the free GPU memory'* && "$ladder_out" == *'unset NINFER_CONTEXT'* &&
+   "$ladder_out" == *'NINFER_KV_CAPACITY'* && "$ladder_out" == *'NINFER_FALLBACK'* ]] || {
+  printf 'run.sh gave no advice on a requested-context refusal:\n%s\n' "$ladder_out" >&2
+  exit 1
+}
+attempts 0 NINFER_TEST_FAILURE='FATAL server failed during startup | minimum Engine runtime reservation requires 2443684608 bytes in addition to 1073741824 bytes of automatic headroom, but only 2004676608 bytes are available'
+[[ "$ladder_out" != *'unset NINFER_CONTEXT'* ]] || {
+  printf 'run.sh blamed NINFER_CONTEXT for an automatic-sizing failure:\n%s\n' "$ladder_out" >&2
   exit 1
 }
 
@@ -826,10 +890,11 @@ chmod +x "$tmp/bin/sha256sum"
 # model's own expected_size and skip the hash, which proves the promotion path without needing a real
 # 19 GB payload.
 downloader="$root/download-model.sh"
-models=(qwen38-27b qwen36-27b qwen36-35b-a3b)
+models=(qwen38-27b qwen38-27b-qad qwen36-27b qwen36-35b-a3b)
 artifact_of() {
   case "$1" in
     qwen38-27b) printf 'qwen3_8_27b.ninfer' ;;
+    qwen38-27b-qad) printf 'qwen3_8_27b_nvfp4_qad.ninfer' ;;
     qwen36-27b) printf 'qwen3_6_27b.ninfer' ;;
     qwen36-35b-a3b) printf 'qwen3_6_35b_a3b.ninfer' ;;
   esac
@@ -1173,7 +1238,8 @@ run_graft HF_TOKEN=t NINFER_GRAFTS=off >/dev/null || graft_fail 'NINFER_GRAFTS=o
 [[ ! -s "$GRAFT_LOG" && ! -e "$gdir" ]] || graft_fail 'NINFER_GRAFTS=off still fetched'
 
 # scripts/run-v100.sh finds the server scripts/v100_build.sh built: in BUILD_DIR when it is set,
-# else in that script's default, $HOME/build-v100, wherever the checkout is.
+# else in that script's default, build-v100/ in the checkout (not created here), then the old
+# default $HOME/build-v100, wherever the checkout is.
 v100_fail() { printf 'run-v100.sh: %s\n' "$1" >&2; exit 1; }
 for layout in build-dir home; do
   v100_home="$tmp/v100-$layout-home"; v100_tree="$tmp/v100-$layout-tree"
@@ -1213,5 +1279,198 @@ rm -rf -- "$v100_home/.cache"
 run_v100_fn NINFER_PREFIX_CACHE=off || v100_fail 'NINFER_PREFIX_CACHE=off did not start'
 ! grep -q -- '--context-store' "$tmp/v100.args" || v100_fail 'NINFER_PREFIX_CACHE=off still passed a store'
 [[ ! -e "$v100_home/.cache/ninfer/context-store" ]] || v100_fail 'NINFER_PREFIX_CACHE=off still created the store'
+
+# run-v100.sh serves Qwen3.6-35B-A3B at two lanes with the Vision tower resident (overlay refuses at
+# startup on this model), refuses NINFER_VISION_RESIDENCY=overlay before starting, and leaves
+# NINFER_VISION=off and NINFER_CONCURRENCY to the caller.
+run_v100_35b() {
+  clear_env HOME="$v100_home" NINFER_TEST_WHO="$tmp/v100.who" NINFER_TEST_ARGS="$tmp/v100.args" \
+    NINFER_MODEL_DIR="$tmp" BUILD_DIR="$v100_tree" "$@" "$root/run-v100.sh" qwen36-35b-a3b
+}
+v100_has() { tr '\n' ' ' < "$tmp/v100.args" | grep -qF -- "$1 "; }
+run_v100_35b >/dev/null 2>&1 || v100_fail '35B-A3B did not start'
+grep -qF -- 'qwen36-35b-a3b-tuned-mtp.json' "$tmp/v100.args" || v100_fail '35B-A3B did not use the tuned MTP profile'
+v100_has '--vision --vision-residency resident' || v100_fail '35B-A3B did not keep the Vision tower resident'
+v100_has '--max-concurrency 2' || v100_fail '35B-A3B did not default to two lanes'
+v100_has '--fit-context 32768' || v100_fail '35B-A3B lost the automatic context fit'
+run_v100_35b NINFER_CONCURRENCY=3 >/dev/null 2>&1 || v100_fail '35B-A3B with NINFER_CONCURRENCY=3 did not start'
+v100_has '--max-concurrency 3' || v100_fail '35B-A3B ignored NINFER_CONCURRENCY'
+rm -f -- "$tmp/v100.args"
+if out="$(run_v100_35b NINFER_VISION_RESIDENCY=overlay 2>&1)"; then v100_fail '35B-A3B accepted overlay residency'; fi
+[[ "$out" == *'NINFER_VISION_RESIDENCY=overlay does not work'* && ! -e "$tmp/v100.args" ]] ||
+  v100_fail "35B-A3B overlay was not refused before starting: $out"
+run_v100_35b NINFER_VISION=off NINFER_VISION_RESIDENCY=overlay >/dev/null 2>&1 || v100_fail '35B-A3B text only did not start'
+! grep -q -- '--vision' "$tmp/v100.args" || v100_fail '35B-A3B NINFER_VISION=off still passed --vision'
+
+# package-release.sh ships the CLI as a link to ninfer-serve when the server runs as the CLI under the name
+# `ninfer` (apps/serve/main.cpp), and a separate `ninfer` binary otherwise. Exercise both on fake build trees in a
+# throwaway copy of the packager's inputs, so nothing lands in the real dist/.
+pkg_fail() { printf 'package-release.sh: %s\n' "$1" >&2; exit 1; }
+pkg="$tmp/pkgrepo"
+mkdir -p -- "$pkg/scripts" "$pkg/docs/release-notes" "$pkg/src/runtime/engine/compaction"
+cp -- "$root/package-release.sh" "$root/run.sh" "$root/download-model.sh" "$root/run-v100.sh" "$pkg/scripts/"
+cp -R -- "$root/profiles" "$pkg/scripts/profiles"
+cp -- "$repo_root/LICENSE" "$pkg/LICENSE"
+cp -- "$repo_root/src/runtime/engine/compaction/NOTICE" "$pkg/src/runtime/engine/compaction/NOTICE"
+cp -- "$repo_root/docs/release-archive-linux.md" "$repo_root/docs/release-archive-v100.md" "$pkg/docs/"
+printf '9.9.9-test\n' > "$pkg/VERSION"
+printf 'notes\n' > "$pkg/docs/release-notes/RELEASE_NOTES_9.9.9.md"
+# package-release.sh checks the server for the right card's machine code whenever cuobjdump is on PATH. A stub
+# keeps this test the same on a box with the CUDA toolkit and one without, and lets it prove the check refuses
+# a tree built for the other card.
+stubbin="$tmp/stubbin"
+mkdir -p -- "$stubbin"
+cat > "$stubbin/cuobjdump" <<'STUB'
+#!/usr/bin/env bash
+echo "ELF file    1: fake.${FAKE_ARCH}.cubin"
+STUB
+chmod +x "$stubbin/cuobjdump"
+fake_tree() {  # fake_tree <dir> multicall|legacy
+  mkdir -p -- "$1/apps" "$1/bench"
+  if [[ "$2" == multicall ]]; then
+    printf '#!/usr/bin/env bash\ncase "$(basename "$0")" in ninfer) echo "ninfer 9.9.9";; *) echo "ninfer-serve 9.9.9";; esac\n' > "$1/apps/ninfer-serve"
+  else
+    printf '#!/usr/bin/env bash\necho "ninfer-serve 9.9.9"\n' > "$1/apps/ninfer-serve"
+    printf '#!/usr/bin/env bash\necho "ninfer 9.9.9"\n' > "$1/apps/ninfer"
+    chmod +x "$1/apps/ninfer"
+  fi
+  printf '#!/usr/bin/env bash\necho bench\n' > "$1/bench/ninfer_bench"
+  chmod +x "$1/apps/ninfer-serve" "$1/bench/ninfer_bench"
+}
+unpack_archive() {  # unpack_archive <target> <tree> -> prints the unpacked directory
+  rm -rf -- "$pkg/dist" "$tmp/unpacked"; mkdir -p -- "$tmp/unpacked"
+  local arch=sm_86; [[ "$1" == v100 ]] && arch=sm_70
+  PATH="$stubbin:$PATH" FAKE_ARCH="$arch" NINFER_PACKAGE_TARGET="$1" NINFER_BUILD_ROOT="$2" \
+    "$pkg/scripts/package-release.sh" >/dev/null 2>"$tmp/pkg.err" || pkg_fail "failed for $1: $(cat -- "$tmp/pkg.err")"
+  tar -xzf "$pkg"/dist/*.tar.gz -C "$tmp/unpacked"
+  printf '%s\n' "$tmp"/unpacked/*/
+}
+for target in rtx3090 v100; do
+  fake_tree "$tmp/pkgtree-multi" multicall
+  out="$(unpack_archive "$target" "$tmp/pkgtree-multi")"
+  [[ -L "${out}ninfer" && "$(readlink -- "${out}ninfer")" == ninfer-serve ]] || pkg_fail "$target: ninfer is not a link to ninfer-serve"
+  [[ "$("${out}ninfer" --version)" == 'ninfer 9.9.9' ]] || pkg_fail "$target: the linked ninfer does not run as the CLI"
+  [[ "$("${out}ninfer-serve" --version)" == 'ninfer-serve 9.9.9' ]] || pkg_fail "$target: ninfer-serve stopped being the server"
+  [[ -x "${out}ninfer_bench" ]] || pkg_fail "$target: ninfer_bench is missing"
+  grep -Eq '  \./ninfer$' "${out}SHA256SUMS.txt" || pkg_fail "$target: SHA256SUMS.txt omits the ninfer link"
+  ( cd -- "$out" && sha256sum -c --quiet SHA256SUMS.txt ) >/dev/null 2>&1 || pkg_fail "$target: SHA256SUMS.txt does not verify"
+
+  fake_tree "$tmp/pkgtree-legacy" legacy
+  out="$(unpack_archive "$target" "$tmp/pkgtree-legacy")"
+  [[ -f "${out}ninfer" && ! -L "${out}ninfer" ]] || pkg_fail "$target: a build without the CLI mode did not get its own ninfer"
+  [[ "$("${out}ninfer" --version)" == 'ninfer 9.9.9' ]] || pkg_fail "$target: the fallback ninfer is the wrong binary"
+done
+# A tree built for the other card is refused, not packaged.
+fake_tree "$tmp/pkgtree-multi" multicall
+if PATH="$stubbin:$PATH" FAKE_ARCH=sm_70 NINFER_PACKAGE_TARGET=rtx3090 NINFER_BUILD_ROOT="$tmp/pkgtree-multi" \
+     "$pkg/scripts/package-release.sh" >/dev/null 2>"$tmp/pkg.err"; then
+  pkg_fail 'an sm_70 tree was packaged as the RTX 3090 archive'
+fi
+grep -q 'holds no sm_86 code' "$tmp/pkg.err" || pkg_fail "the wrong-card refusal did not say why: $(cat -- "$tmp/pkg.err")"
+
+# Release trees carry no -lineinfo, and the V100 tree no PTX: package-release.sh reads both from the tree's
+# CMakeCache.txt the way CMake's if(<variable>) does. First its reader, against what CMake itself makes of each
+# value (tests/release/cmake-truth-values.txt, generated with `cmake -P`).
+(
+  build_root="$tmp/cachetree"; mkdir -p -- "$build_root"
+  eval "$(sed -n '/^cache_option_on() {/,/^}/p' "$root/package-release.sh")"
+  declare -F cache_option_on >/dev/null || pkg_fail 'cache_option_on is missing from package-release.sh'
+  while IFS=$'\t' read -r want value; do
+    [[ "$want" == '#'* ]] && continue
+    printf 'NINFER_CUDA_LINEINFO:BOOL=%s\n' "$value" > "$build_root/CMakeCache.txt"
+    if cache_option_on NINFER_CUDA_LINEINFO; then got=on; else got=off; fi
+    [[ "$got" == "$want" ]] || pkg_fail "the cache reader says '$value' is $got; CMake says $want"
+  done < "$repo_root/tests/release/cmake-truth-values.txt"
+  printf 'FOO:BOOL=OFF\nNINFER_CUDA_LINEINFO:STRING=TRUE\nBAR:BOOL=ON\n' > "$build_root/CMakeCache.txt"
+  cache_option_on NINFER_CUDA_LINEINFO || pkg_fail 'the cache reader missed a STRING entry among others'
+  printf 'NINFER_CUDA_LINEINFO_X:BOOL=ON\n' > "$build_root/CMakeCache.txt"
+  ! cache_option_on NINFER_CUDA_LINEINFO || pkg_fail 'the cache reader matched a longer name with the same prefix'
+  printf 'ninfer_cuda_lineinfo:BOOL=ON\n' > "$build_root/CMakeCache.txt"
+  ! cache_option_on NINFER_CUDA_LINEINFO || pkg_fail 'the cache reader matched the name in another case'
+  rm -f -- "$build_root/CMakeCache.txt"
+  ! cache_option_on NINFER_CUDA_LINEINFO || pkg_fail 'the cache reader counted a tree with no cache as on'
+  rm -rf -- "$build_root"
+) || exit 1
+# Then the refusals themselves, on fake trees: nothing may reach dist/.
+pkg_cache() {  # pkg_cache <target> <cache lines...>: package a fake multicall tree with that CMakeCache.txt
+  local target="$1" arch=sm_86; shift; [[ "$target" == v100 ]] && arch=sm_70
+  rm -rf -- "$pkg/dist" "$tmp/pkgtree-cache"; fake_tree "$tmp/pkgtree-cache" multicall
+  printf '%s\n' "$@" > "$tmp/pkgtree-cache/CMakeCache.txt"
+  PATH="$stubbin:$PATH" FAKE_ARCH="$arch" NINFER_PACKAGE_TARGET="$target" NINFER_BUILD_ROOT="$tmp/pkgtree-cache" \
+    "$pkg/scripts/package-release.sh" >/dev/null 2>"$tmp/pkg.err"
+}
+for target in rtx3090 v100; do
+  ! pkg_cache "$target" 'NINFER_CUDA_LINEINFO:BOOL=TRUE' || pkg_fail "$target: a -lineinfo tree (=TRUE) was packaged"
+  grep -q 'NINFER_CUDA_LINEINFO on' "$tmp/pkg.err" || pkg_fail "$target: the -lineinfo refusal did not say why: $(cat -- "$tmp/pkg.err")"
+  [[ ! -e "$pkg/dist" ]] || pkg_fail "$target: the -lineinfo refusal wrote to dist/ first"
+done
+! pkg_cache v100 'NINFER_CUDA_LINEINFO:BOOL=OFF' 'NINFER_CUDA_PTX:STRING=ON' 'NINFER_CUDA_PTX_EFFECTIVE:INTERNAL=ON' ||
+  pkg_fail 'v100: a tree with PTX was packaged'
+grep -q 'NINFER_CUDA_PTX on' "$tmp/pkg.err" || pkg_fail "v100: the PTX refusal did not say why: $(cat -- "$tmp/pkg.err")"
+[[ ! -e "$pkg/dist" ]] || pkg_fail 'v100: the PTX refusal wrote to dist/ first'
+pkg_cache rtx3090 'NINFER_CUDA_LINEINFO:BOOL=OFF' 'NINFER_CUDA_PTX:STRING=AUTO' 'NINFER_CUDA_PTX_EFFECTIVE:INTERNAL=ON' ||
+  pkg_fail "rtx3090: a tree with PTX (which it keeps) was refused: $(cat -- "$tmp/pkg.err")"
+pkg_cache v100 'NINFER_CUDA_LINEINFO:BOOL=OFF' 'NINFER_CUDA_PTX:STRING=AUTO' 'NINFER_CUDA_PTX_EFFECTIVE:INTERNAL=OFF' ||
+  pkg_fail "v100: a machine-code-only tree was refused: $(cat -- "$tmp/pkg.err")"
+rm -rf -- "$tmp/pkgtree-cache"
+rm -rf -- "$pkg/dist" "$tmp/unpacked" "$tmp/pkgtree-multi" "$tmp/pkgtree-legacy"
+
+# v100_build.sh turns the benchmarks on when ninfer_bench is asked for (the release builds it) and leaves the
+# setting alone otherwise. Stub cmake and ninja to read the configure line.
+cat > "$stubbin/cmake" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "$STUB_LOG"
+STUB
+printf '#!/usr/bin/env bash\nexit 0\n' > "$stubbin/ninja"
+chmod +x "$stubbin/cmake" "$stubbin/ninja"
+for targets in 'ninfer-serve ninfer_bench' 'ninfer-serve'; do
+  : > "$tmp/stub.log"
+  # shellcheck disable=SC2086
+  PATH="$stubbin:$PATH" STUB_LOG="$tmp/stub.log" BUILD_DIR="$tmp/v100build" JOBS=2 "$root/v100_build.sh" $targets \
+    >/dev/null 2>&1 || pkg_fail "v100_build.sh $targets failed"
+  if [[ "$targets" == *ninfer_bench* ]]; then
+    grep -q -- -DNINFER_BUILD_BENCHMARKS=ON "$tmp/stub.log" || pkg_fail "v100_build.sh $targets did not configure the benchmarks"
+  elif grep -q -- NINFER_BUILD_BENCHMARKS "$tmp/stub.log"; then
+    pkg_fail "v100_build.sh $targets touched the benchmarks setting"
+  fi
+done
+rm -f -- "$stubbin/cmake" "$stubbin/ninja"
+
+# The build scripts note a build tree whose real location is not directly inside the checkout (ccache
+# cannot share it with other worktrees). Checked on the helper both scripts call after their options.
+# shellcheck source=scripts/lib/build-dir-note.sh
+. "$root/lib/build-dir-note.sh"
+mkdir -p "$tmp/note-checkout/inside" "$tmp/note-elsewhere"
+ln -s "$tmp/note-elsewhere" "$tmp/note-checkout/linked"
+note_fail() { printf 'build-dir note: %s\n' "$1" >&2; exit 1; }
+note_case() { # expect(yes|no) build_dir
+  local out
+  out="$(note_build_dir_outside_checkout "$2" "$tmp/note-checkout" BUILD_DIR build-v100 2>&1)"
+  if [[ "$1" == yes && "$out" != note:* ]]; then note_fail "none for $2"; fi
+  if [[ "$1" == no && -n "$out" ]]; then note_fail "unexpected for $2: $out"; fi
+}
+note_case no "$tmp/note-checkout/inside"
+note_case no "$tmp/note-checkout/not-created-yet"
+note_case yes "$tmp/note-elsewhere"
+note_case yes "$tmp/note-checkout/nested/build-v100"
+note_case yes "$tmp/note-checkout/linked"
+ln -s "$tmp/note-not-created" "$tmp/note-checkout/dangling"
+note_case yes "$tmp/note-checkout/dangling"
+# build.sh resolves a relative --build-dir against the repo root (where cmake runs), not the caller's
+# directory: started from elsewhere with --build-dir build-linux, it builds and notes nothing.
+cat > "$stubbin/cmake" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "$STUB_LOG"
+STUB
+printf '#!/usr/bin/env bash\nexit 0\n' > "$stubbin/ninja"
+chmod +x "$stubbin/cmake" "$stubbin/ninja"
+: > "$tmp/stub.log"
+out="$(cd "$tmp" && PATH="$stubbin:$PATH" STUB_LOG="$tmp/stub.log" CUDACXX="$(command -v true)" \
+  "$root/build.sh" --build-dir build-linux 2>&1)" || note_fail "build.sh --build-dir build-linux failed: $out"
+if [[ "$out" == *"note: the build tree"* ]]; then note_fail "relative --build-dir was checked against the caller's directory"; fi
+grep -q -- "-B $(cd "$root/.." && pwd)/build-linux " "$tmp/stub.log" ||
+  note_fail "relative --build-dir did not configure <repo>/build-linux: $(cat -- "$tmp/stub.log")"
+rm -f -- "$stubbin/cmake" "$stubbin/ninja"
+rm -rf -- "$tmp/note-checkout" "$tmp/note-elsewhere"
 
 printf '%s\n' 'Linux script checks passed.'

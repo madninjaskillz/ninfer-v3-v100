@@ -97,6 +97,35 @@ Open: the gateway still admits 4 at once on A (`/status` lanes 4; a 6-request te
 2). `overlay()` in orca-router `control/startup.rs` never copies the running profile's lanes into
 `upstreams[card].lanes`, which stays at the static `router.json` value (A=4).
 
+## Session 3 (2026-11-28 15:37-16:02, `rebase-probe/logs/*-r[123]-*`): 3 interleaved rounds at the live 6-lane config
+
+Both arms: 6 lanes x 131072, `--device-state-slots 6`, `NINFER_TP_EMBEDDING_HOST=1`, 0.55/0.45, MTP 3,
+vision on; order live, rebase, live, rebase, live, rebase. `rep3-compare.py live rb`. Each round value
+is the mean of the bench's 2 internal reps; spread = (max-min)/mean over the 3 rounds, the larger arm's.
+
+| metric | live 076ab0c4d (rounds) | mean | rebase d2eb8f155 (rounds) | mean | delta | spread |
+|---|---|---|---|---|---|---|
+| decode, 1 request | 93.6/93.5/93.6 | 93.6 | 94.7/94.7/94.7 | 94.7 | +1.2% | 0.1% |
+| decode, 4 requests total | 213.4/212.1/214.1 | 213.2 | 214.1/214.1/215.4 | 214.5 | +0.6% | 0.9% |
+| decode, 6 requests total | 228.5/227.9/230.8 | 229.1 | 233.2/231.4/234.2 | 232.9 | +1.7% | 1.3% |
+| prefill ~2.2k | 1306.5/1307.2/1309.7 | 1307.8 | 1308.5/1310.6/1304.9 | 1308.0 | +0.0% | 0.4% |
+| prefill ~16k | 1311.2/1310.8/1310.5 | 1310.8 | 1310.5/1311.4/1309.8 | 1310.5 | -0.0% | 0.1% |
+| decode after a 1,656-token prompt | 95.8/95.8/95.8 | 95.8 | 97.9/97.8/97.8 | 97.9 | +2.2% | 0.1% |
+| decode after a 12,420-token prompt | 80.3/80.4/80.4 | 80.4 | 86.1/86.0/86.0 | 86.0 | +7.0% | 0.1% |
+
+PASS on every row. Text: 1,656-token summary identical; 12,420-token summary parts at char 614/1385
+in every round (sum order) and stays coherent. KV on the rebase build: `786,432 tokens, int8 | pages
+12,288/12,288 | free 3.24 GiB`.
+
+## Live (2026-11-28 16:07)
+
+`merged-dense-tp` runs `builds/merged-rebase-d2eb8f155` (build key `merged-tp-rb6`, profile
+`ninfer-merged-tp-rb6`): 6 lanes x 131072, `NINFER_TP_EMBEDDING_HOST=1`, 0.55/0.45, MTP 3, images.
+Startup KV 786,432 tokens (6 x 131072), free 3.16 GiB. Live-check PASS (aliases as before), router
+`/status` lanes 6, slots A1-A6, 6 concurrent chats through :8010 all admitted (max in flight 6,
+queued 0). Rollback: the layout back on `ninfer-merged-tp-6lane` (076ab0c4d); `ninfer-merged-tp-4lane`
+(41a96fdc8) kept too. Catalog backup `rebase-probe/golive/live-before-20261128-160355.toml`.
+
 ## Defaults on this branch
 
 - `NINFER_SM70_VERIFY_ATTN_HMMA_TP` (12-head TC verify): on by default in code; measured +6.9%

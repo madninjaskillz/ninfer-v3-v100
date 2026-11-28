@@ -224,7 +224,38 @@ Commits 1075553ff, d788ab4a2, 076ab0c4d; build `builds/merged-tp-076ab0c4d`. Res
 3. **MTP draft window** (`NINFER_MTP_ATTENTION_WINDOW=auto|N`, opt-in), from iamwavecut/ninfer-all
    554a0e680 + 286c234b0. Under TP the MTP layer is whole on rank 0, so the window is rank 0's.
 
-Results: pending the session.
+Results (2026-11-28, sessions `p5-s1.sh` and `p5-s2.sh`, TP 0.55/0.45 with MTP 3 + lm-head draft, against the live
+build 41a96fdc8; single-request greedy texts identical to it unless noted):
+
+- **KV capacity** (auto, int8, vision on, `--max-context 262144`; rank 0 binds in every arm):
+
+  | arm | lanes | pages | tokens |
+  |---|---|---|---|
+  | live 41a96fdc8 | 4 | 12,743 | 815,552 |
+  | 076ab0c4d (head prefix) | 4 | 13,319 | 852,416 (+4.5%) |
+  | + `NINFER_TP_EMBEDDING_HOST=1` | 4 | 14,362 | 919,168 (+12.7%) |
+  | + embedding host | 8 | 13,788 | 882,432 |
+  | + embedding host, ctx 184320 | 6 | 14,075 | 900,800 |
+  | head prefix only, ctx 184320 | 6 | 13,032 | 834,048 |
+
+- **Speed** (total tok/s, 384 tokens): live 1 request 95.9; head prefix 96.2 / 4 requests 214.0;
+  embedding host 96.0 / 215.2 (4), 229.3 (6 lanes), 251.4 (8 lanes). No regression vs 96/216.
+  Batched lane 0 differs rep to rep in every arm (batch composition), single requests do not.
+- **MTP window** `auto` (1 request, text identical on vs off as expected):
+  TP 50.6k tokens 67.68 vs 67.71 tok/s off, acceptance 48% vs 52%; TP 97.8k 50.04 vs 52.31,
+  acceptance 50% vs 60%; TP 104.6k (`p5-s2.sh`; the longest prompt the corpus gives) 46.32 vs
+  44.51, acceptance 51% vs 54%; card A 50.6k 40.14 vs 40.17. One rep each, within +-4% either
+  way: no clear gain, stays off.
+- **Tests** (`p5-s2.sh`, build `src-tp/build-tp-tests`): softmax attention with Split-D on, and
+  with the three-way split forced (`NINFER_SM70_SPLITKV3_MIN_KV=64`), the window op test, and the
+  real TP stages test with Split-D on (plain, eager, uneven FFN split, MTP: all identical) pass.
+- **Split-D**: TP prefill 2.2k 1290 vs 1309 tok/s, 12.4k 1293 vs 1315; card A 1271 vs 1260 and
+  1244 vs 1223; 1-request decode TP 92.9 vs 95.9, card A 72.5 vs 76.1 (per-call position check
+  and sync). Texts part at 275-614 chars (a different numeric path; TP vs one card parts at the
+  same scale). No gain: stays opt-in, off.
+- **Catalog proposal** (not applied): 076ab0c4d + `NINFER_TP_EMBEDDING_HOST=1`,
+  `--max-concurrency 6 --max-context 184320`: a 900k-token pool, any request up to 184k, six at
+  ~150k together (6 x 147456 fits outright).
 
 ## Resume
 

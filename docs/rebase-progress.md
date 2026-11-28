@@ -289,6 +289,27 @@ window.
   (1 + lanes x (K+1)/32): 0.9 at one lane (unchanged), 0.7 at six, so the narrow window gets tried
   and its measured cost then decides.
 
+## Two lanes: one card vs TP, DFlash2 vs MTP3 (session 11, 2026-11-28 22:16-22:47, `logs/*-s11-*`, `adres2.jsonl`)
+
+`--max-concurrency 2 --device-state-slots 2`, vision, int8 KV; DFlash2 = K7 + n-gram 15 (build 49a3473d4),
+MTP3 = build d2eb8f155; one card = card A alone; TP = 0.55/0.45 + `NINFER_TP_EMBEDDING_HOST=1`. Context:
+the largest multiple of 4096 with KV >= 2 x context (`ana11.py`, `adbench.py`, greedy, 384 tokens).
+Two interleaved rounds (r1 df1, mt1, dftp, mttp; r2 reversed); the rounds agree within 0.7 tok/s.
+
+| total tok/s (acceptance) | DF2 one card | MTP3 one card | DF2 TP | MTP3 TP |
+|---|---|---|---|---|
+| 2-lane context | 61,440 (KV 122,880) | 110,592 (KV 221,184) | 262,144 (KV 524,288) | 262,144 (KV 524,288) |
+| code, 1 request | 140.2 / 140.1 (68%) | 98.1 / 98.0 (82%) | 169.3 / 169.4 (65%) | 126.0 / 126.2 (83%) |
+| code, 2 | 151.4 / 151.4 (57%) | 162.2 / 162.2 (79%) | 190.6 / 190.9 (56%) | 202.7 / 202.0 (79%) |
+| prose, 1 | 78.8 / 78.8 (37%) | 73.6 / 73.6 (62-68%) | 97.4 / 97.5 (37%) | 96.4 / 96.5 (63-69%) |
+| prose, 2 | 95.4 / 95.4 (29%) | 134.3 / 134.3 (55%) | 122.2 / 122.4 (30%) | 164.0 / 163.9 (55%) |
+
+- One card, DFlash2: KV stays 125,952 tokens from 65,536 to 114,688 asked (drafter + workspace), so
+  2 lanes fit 61,440; 131,072 does not start (runtime reservation). 262,144 is the largest asked under TP.
+- Two one-card DFlash2 copies (A and B, 1 lane each, 61,440): card A code 140.1 / prose 78.8, card B
+  125.8 / 70.7 alone and the same with both busy, so 2 requests total code 266.0, prose 149.6.
+- Not live (measurement only).
+
 ## Defaults on this branch
 
 - `NINFER_SM70_VERIFY_ATTN_HMMA_TP` (12-head TC verify): on by default in code; measured +6.9%

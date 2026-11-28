@@ -126,6 +126,35 @@ Startup KV 786,432 tokens (6 x 131072), free 3.16 GiB. Live-check PASS (aliases 
 queued 0). Rollback: the layout back on `ninfer-merged-tp-6lane` (076ab0c4d); `ninfer-merged-tp-4lane`
 (41a96fdc8) kept too. Catalog backup `rebase-probe/golive/live-before-20261128-160355.toml`.
 
+## DFlash2 drafter: session 4 (2026-11-28 19:08-19:18, single card A, `rebase-probe/logs/*-s4-*`, `dfres.jsonl`)
+
+- Already on this branch from the parent: #605 (drafter linears on dp4a), #610, #625, #647.
+- No download: our `qwen3_8_27b_piadapted_abl_nvfp4.v3fork.ninfer` and the base
+  `qwen3_8_27b_nvfp4.ninfer` both carry the `dflash2` component (5 sliding-window layers, taps target
+  layers 5/19/33/47/61, mask token 248070).
+- The parent's 147 code / 190 JSON are on the Q4/Q5 groupwise 27B; its NVFP4 QAD figures are DFlash2
+  116 vs MTP3 90 on code.
+- Under TP: refused at startup (`startup.cpp`: "--tensor-parallel does not run a masked drafter";
+  `run_tensor_parallel` throws on a feature tap). Under TP rank 0 holds a full copy of the residual after
+  every layer, so the tap can capture there as stage 0 does; the drafter runs whole on rank 0.
+
+Build d2eb8f155 on card A, 65,536 context, 2 lanes, INT8 KV, greedy, 400 tokens, 2 reps (identical
+to 0.1 tok/s); MTP3 = `--spec mtp --draft-tokens 3 --lm-head-draft`, DFlash2 = `--spec dflash2
+--draft-tokens 7 --lm-head-draft --ngram-draft-tokens 15`. Decode tok/s (acceptance):
+
+| prompt | ours MTP3 | ours DFlash2 | base MTP3 | base DFlash2 |
+|---|---|---|---|---|
+| code | 98.6 (0.83) | **141.8** (0.69) | 95.3 (0.79) | 125.8 (0.59) |
+| JSON | 106.5 (0.92) | **159.2** (0.77) | 107.0 (0.93) | 172.3 (0.86) |
+| agent (tools, thinking) | 99.5 (0.85) | **137.1** (0.62) | 91.3 (0.76)* | 104.0 (0.47)* |
+| chat (travel plan) | 67.8 (0.46) | 68.3 (0.26) | 64.3 (0.42) | 61.2 (0.21) |
+| think (arithmetic) | 89.8 (0.72) | **126.2** (0.59) | 93.5 (0.77) | 139.6 (0.66) |
+
+\* the base model stops after 145-218 tokens here. Texts: DFlash2 parts from MTP3's at different
+chars (the verify width changes sum order), JSON identical, all coherent; the agent prompt's tool
+call is the same `read_file`. Drafter memory on one card: runtime 6.00 -> 7.56 GiB, free 5.94 ->
+4.00 GiB at 2 lanes.
+
 ## Defaults on this branch
 
 - `NINFER_SM70_VERIFY_ATTN_HMMA_TP` (12-head TC verify): on by default in code; measured +6.9%

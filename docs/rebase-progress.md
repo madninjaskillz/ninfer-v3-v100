@@ -155,6 +155,40 @@ chars (the verify width changes sum order), JSON identical, all coherent; the ag
 call is the same `read_file`. Drafter memory on one card: runtime 6.00 -> 7.56 GiB, free 5.94 ->
 4.00 GiB at 2 lanes.
 
+## DFlash2 under tensor parallelism (sessions 5-6, 2026-11-28 19:23-20:21)
+
+Code: `0b6f40091` (rank 0 captures the feature layers from its replica of the residual and runs the
+drafter whole; no refusal) and `e7830ae8d` (narrower rounds, e.g. n-gram copy rounds, over several
+StateImage shards: per-shard narrowed ReplaySSM records and folds). Verify attention for TP's
+12-head share: 3-8 columns per request on the tensor-core kernel, 9-16 on the chunked CUDA-core
+path (as on one card).
+
+TP real tests (`test-s6-real-tp.log`, build e7830ae8d tree = `builds/merged-rebase-49a3473d4`): all
+rows identical, including the new ones: DFlash2 (graphs), DFlash2 eager, DFlash2 + n-gram copies on
+a 0.55/0.45 split.
+
+One arm each at the live 6-lane config (131072, `--device-state-slots 6`,
+`NINFER_TP_EMBEDDING_HOST=1`, 0.55/0.45, vision), single rep, so indicative only:
+
+| | MTP3 (d2eb8f155) | DFlash2 K7 + n-gram 15 | DFlash2 K7 |
+|---|---|---|---|
+| dfbench code, 1 request | 125.9 | 171.3 | 171.1 |
+| dfbench JSON | 136.5 | 202.2 | 209.4 |
+| dfbench agent | 122.9 | 192.8 | 174.2 |
+| dfbench chat | 77.8 | 82.4 | 82.2 |
+| dfbench think | 114.1 | 145.1 | 144.9 |
+| essay decode, 1 request (2 reps) | 93.2 / 96.5 | 95.1 / 91.3 | 94.5 / 90.9 |
+| essay decode, 4 requests total | 210.2 / 216.2 | 130.0 / 133.3 | 130.0 / 134.1 |
+| essay decode, 6 requests total | 225.1 / 236.3 | 79.3 / 83.6 | 78.7 / 84.8 |
+| KV tokens (of 786,432) | 786,432 | 581,376 | 604,416 |
+
+- 1 request: +36% code, +48-53% JSON, +42-57% agent, +6% chat, +27% think; essay prose level.
+- Batched decode collapses: 4 requests -38%, 6 requests -65%. GPU-bound (host 0.3-0.9%). The
+  parent's own single-V100 record shows the same (two requests total: MTP3 122.0-122.8, DFlash2
+  74.0-74.2), so it is DFlash2's batch scaling on sm_70, not tensor parallelism.
+- KV falls short of 6 x 131072 by 23-26% (drafter state and wider round workspace on rank 0).
+- Not live: the 6-request total collapses.
+
 ## Defaults on this branch
 
 - `NINFER_SM70_VERIFY_ATTN_HMMA_TP` (12-head TC verify): on by default in code; measured +6.9%

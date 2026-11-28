@@ -3463,6 +3463,24 @@ int run_tensor_core_verify_cases() {
     for (const AttentionCase& test_case : cached_cases) {
         failures += run_a3_case(geometry, kPlanInt8, test_case, MappingPattern::Offset);
     }
+#if defined(NINFER_SM70)
+    // A tensor-parallel rank's share of the 27B (12 query heads over 2 KV heads) takes the same
+    // kernel (NINFER_SM70_VERIFY_ATTN_HMMA_TP): the widths either side of each threshold, a split
+    // past 64 pages, cached rows, and four MTP3 lanes (B=4, T=4) in different key tiers.
+    constexpr Geometry kTpShare{"d256-h12-kv2", 12, 2};
+    const AttentionCase share_cases[] = {
+        {1, 24576, 24577, 1201u}, {2, 6144, 6146, 1202u},  {3, 1500, 1503, 1203u},
+        {4, 40000, 40004, 1204u}, {4, 900, 904, 1205u},    {5, 100, 8192, 1206u},
+        {8, 9000, 9008, 1207u},   {8, 170000, 170008, 1208u},
+    };
+    for (const AttentionCase& test_case : share_cases) {
+        failures += run_a1_case(kTpShare, kPlanInt8, test_case, MappingPattern::Fragmented);
+    }
+    failures += run_a3_case(kTpShare, kPlanInt8, {4, 12000, 12004, 1209u}, MappingPattern::Offset);
+    failures += run_batch_case(kTpShare, kPlanInt8,
+                               {4, {3000, 20000, 900, 45000}, {4, 4, 3, 4}, {0, 1, 2, 3},
+                                MappingPattern::Fragmented, 1210u});
+#endif
     return failures;
 }
 

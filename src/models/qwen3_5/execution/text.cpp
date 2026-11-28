@@ -1402,8 +1402,17 @@ GdnReplayRecordLayer TextContext::replay_layer(std::uint32_t layer, std::int32_t
         return replay_records_->layer(static_cast<std::int32_t>(layer), batch);
     }
     const GdnShard located = gdn_shard(layer);
-    return stage_runtime_->replay[located.shard]->layer(static_cast<std::int32_t>(located.local),
-                                                        batch);
+    // The round's records (set per pass) pick the width: the widest, or a narrower family's.
+    const std::vector<const GdnReplayRecords*>* set = &stage_runtime_->replay;
+    if (replay_records_ != nullptr &&
+        replay_records_->spec.width != stage_runtime_->replay.front()->spec.width) {
+        set = nullptr;
+        for (const auto& narrow : stage_runtime_->narrow_replay) {
+            if (narrow.front()->spec.width == replay_records_->spec.width) { set = &narrow; }
+        }
+        if (set == nullptr) { throw std::logic_error("a narrower round has no per-shard records"); }
+    }
+    return (*set)[located.shard]->layer(static_cast<std::int32_t>(located.local), batch);
 }
 
 // The layers of one stage, in order. On one device this is the whole model.

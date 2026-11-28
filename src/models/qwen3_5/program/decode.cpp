@@ -167,6 +167,20 @@ const ops::GdnReplayFoldPlan& ProgramImpl::round_replay_fold(std::uint32_t verif
     throw std::logic_error("speculative round width has no ReplaySSM fold");
 }
 
+const ops::GdnReplayFoldPlan& ProgramImpl::round_extra_replay_fold(std::size_t shard,
+                                                                   std::uint32_t verify_drafts) const {
+    if (shard == 0 || shard > extra_replay_fold.size()) {
+        throw std::logic_error("ReplaySSM fold shard is out of range");
+    }
+    if (verify_drafts == max_verify_drafts) { return *extra_replay_fold[shard - 1]; }
+    for (const NarrowReplayView& view : narrow_replay_views) {
+        if (view.records.spec.width == static_cast<std::int32_t>(verify_drafts + 1U)) {
+            return view.extra_folds.at(shard - 1);
+        }
+    }
+    throw std::logic_error("speculative round width has no ReplaySSM fold on a later shard");
+}
+
 SpeculativeRoundFamily& ProgramImpl::round_family(SpeculativeRoundKind kind, std::uint32_t drafts) {
     SpeculativeRoundFamily* best = nullptr;
     for (SpeculativeRoundFamily& family : round_families) {

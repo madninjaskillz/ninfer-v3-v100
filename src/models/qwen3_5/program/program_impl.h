@@ -186,6 +186,10 @@ struct SpeculativeRoundFamily {
 struct NarrowReplayView {
     GdnReplayRecords records;
     ops::GdnReplayFoldPlan fold;
+    // StateImage shards 1.. (pipeline stages, tensor-parallel ranks): their records at this width,
+    // and the folds that read them. Empty on one shard.
+    std::vector<GdnReplayRecords> extra_records;
+    std::vector<ops::GdnReplayFoldPlan> extra_folds;
 };
 
 // A Forward stage publishes these IDs before target execution finishes. Program owns the
@@ -640,6 +644,9 @@ public:
     [[nodiscard]] const GdnReplayRecords* round_replay_records(std::uint32_t verify_drafts) const;
     [[nodiscard]] const ops::GdnReplayFoldPlan&
     round_replay_fold(std::uint32_t verify_drafts) const;
+    // StateImage shard `shard`'s (1..) fold for a round of `verify_drafts`.
+    [[nodiscard]] const ops::GdnReplayFoldPlan&
+    round_extra_replay_fold(std::size_t shard, std::uint32_t verify_drafts) const;
     // Only when the model is split over several devices: the state shards, replay records and
     // links a forward pass crosses.
     std::unique_ptr<execution::StageRuntime> stage_runtime;

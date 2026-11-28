@@ -28,6 +28,8 @@ struct StageRuntime {
     // The ReplaySSM record storage of each shard, in the same order; empty without speculative
     // decoding. A stage records only its own layers, on its own device.
     std::vector<const GdnReplayRecords*> replay;
+    // Narrower round families' records, each one per shard as `replay` (narrow_replay[i][s]).
+    std::vector<std::vector<const GdnReplayRecords*>> narrow_replay;
 
     // forward[s] carries the residual from stage s to stage s+1; `back` from the last stage to rank
     // 0. `control[s-1]` carries the small position, row and slot tensors the layers read from rank 0

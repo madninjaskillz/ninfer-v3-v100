@@ -376,13 +376,18 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                 round_replay_records(shape.verify_drafts) != nullptr) {
                 continue;
             }
-            if (state_images->shard_count() != 1) {
-                throw std::logic_error("pipeline stages verify every round at one width");
-            }
-            GdnReplayRecords narrowed =
-                replay_records->narrowed(static_cast<std::int32_t>(shape.verify_drafts + 1U));
+            const auto width = static_cast<std::int32_t>(shape.verify_drafts + 1U);
+            GdnReplayRecords narrowed = replay_records->narrowed(width);
             ops::GdnReplayFoldPlan fold(narrowed, state_images->linear(0).all_layers_view());
-            narrow_replay_views.push_back(NarrowReplayView{narrowed, std::move(fold)});
+            NarrowReplayView view{narrowed, std::move(fold), {}, {}};
+            // Every other shard records and folds its own layers at the same width.
+            for (std::size_t shard = 1; shard < state_images->shard_count(); ++shard) {
+                GdnReplayRecords extra = extra_replay_records.at(shard - 1)->narrowed(width);
+                view.extra_folds.emplace_back(extra,
+                                              state_images->linear(shard).all_layers_view());
+                view.extra_records.push_back(extra);
+            }
+            narrow_replay_views.push_back(std::move(view));
         }
     }
     for (const SpeculativeRoundShape& shape : plan.round_shapes) {
@@ -395,6 +400,12 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             stage_runtime->replay.push_back(&*replay_records);
             for (const auto& records : extra_replay_records) {
                 stage_runtime->replay.push_back(records.get());
+            }
+            // A narrower round's records, one per shard (narrow_replay_views is complete here).
+            for (const NarrowReplayView& view : narrow_replay_views) {
+                std::vector<const GdnReplayRecords*> set{&view.records};
+                for (const GdnReplayRecords& records : view.extra_records) { set.push_back(&records); }
+                stage_runtime->narrow_replay.push_back(std::move(set));
             }
         }
     }

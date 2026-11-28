@@ -414,7 +414,7 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
         for (std::size_t shard = 1; shard < state_images->shard_count(); ++shard) {
             const std::size_t rank = state_images->shard(shard).rank;
             const RankBinding bind(device, rank);
-            extra_replay_fold[shard - 1]->execute(fold_span, compute_streams[rank]);
+            round_extra_replay_fold(shard, verify_drafts).execute(fold_span, compute_streams[rank]);
         }
 
         // Sparse acceptance reads counts. Publish only the prefix licensed by the Frontend.

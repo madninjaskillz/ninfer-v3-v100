@@ -1238,9 +1238,8 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         if (options.speculative.draft_tokens == 0 || options.speculative.draft_tokens > 15) {
             throw std::invalid_argument("masked draft window must be in [1,15]");
         }
-        if (parameters.text.tensor_parallel()) {
-            throw std::invalid_argument("--tensor-parallel does not run a masked drafter");
-        }
+        // Under tensor parallelism rank 0 holds a replica of the residual after every layer, so
+        // it captures the feature layers itself and runs the drafter whole, as one device does.
         break;
     }
     if (options.speculative.ngram_min_match < 4 || options.speculative.ngram_min_match > 64) {
@@ -1494,6 +1493,8 @@ std::size_t divided_head_link_bytes(const SequencePlanImpl& plan) {
 std::size_t stage_feature_layer_count(const SequencePlanImpl& plan, std::size_t stage) {
     if (stage == 0 || !plan.features.masked_draft()) { return 0; }
     const auto& text = plan.parameters->text;
+    // Tensor-parallel ranks share every layer; rank 0's replica is the whole residual.
+    if (text.tensor_parallel()) { return 0; }
     if (stage >= text.rank_count) { throw std::out_of_range("pipeline stage is out of range"); }
     const auto& draft = plan.parameters->model.config().draft;
     if (!draft) { throw std::logic_error("masked draft Program has no draft configuration"); }

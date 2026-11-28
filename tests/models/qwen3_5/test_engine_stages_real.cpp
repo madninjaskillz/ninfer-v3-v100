@@ -70,6 +70,8 @@ struct Configuration {
     bool tensor_parallel = false;
     std::vector<double> tensor_split;
     std::size_t agree_tokens = 0;
+    // DFlash2 n-gram copy drafting (--ngram-draft-tokens); 0 off.
+    std::uint32_t ngram_draft_tokens = 0;
 };
 
 // Stage i of a configuration sits on the i-th id of NINFER_TEST_DEVICE_IDS, wrapping around; without
@@ -124,6 +126,7 @@ ninfer::EngineOptions engine_options(const char* artifact, const Configuration& 
         options.speculative.backend       = ninfer::SpeculativeBackend::DFlash2;
         options.speculative.draft_tokens  = 7;
         options.speculative.proposal_head = ninfer::ProposalHead::Optimized;
+        options.speculative.ngram_draft_tokens = configuration.ngram_draft_tokens;
         break;
     default:
         break;
@@ -388,9 +391,10 @@ PressureOutputs pressure(const char* artifact, const std::vector<int>& devices,
 // when the reference cannot be built.
 std::optional<Outputs> optional_reference(const char* artifact, const Configuration& configuration,
                                           const char* rows) {
-    // The tensor-parallel rows alone compare with the plain and MTP references only.
+    // The tensor-parallel rows alone compare with the plain, MTP and DFlash2 references only.
     if (flag("NINFER_TEST_TENSOR_PARALLEL_ONLY") &&
-        configuration.backend != ninfer::SpeculativeBackend::Mtp) {
+        configuration.backend != ninfer::SpeculativeBackend::Mtp &&
+        configuration.backend != ninfer::SpeculativeBackend::DFlash2) {
         std::cout << rows << " rows skipped: NINFER_TEST_TENSOR_PARALLEL_ONLY\n";
         return std::nullopt;
     }
@@ -452,6 +456,12 @@ int run() {
         artifact,
         reference_of({.label = "DFlash2", .backend = ninfer::SpeculativeBackend::DFlash2}),
         "DFlash2");
+    const auto dflash2_ngram = optional_reference(
+        artifact,
+        reference_of({.label              = "DFlash2, n-gram copies",
+                      .backend            = ninfer::SpeculativeBackend::DFlash2,
+                      .ngram_draft_tokens = 15}),
+        "DFlash2 n-gram");
     const auto rk4v4 = optional_reference(
         artifact,
         reference_of({.label    = "rk4v4",
@@ -559,6 +569,28 @@ int run() {
           .tensor_parallel = true,
           .agree_tokens    = 8},
          &mtp},
+        // DFlash2: rank 0 captures the feature layers from its replica and runs the drafter.
+        {{.label           = "tensor parallel, two ranks, DFlash2",
+          .devices         = {0, 1},
+          .backend         = ninfer::SpeculativeBackend::DFlash2,
+          .tensor_parallel = true,
+          .agree_tokens    = 8},
+         &dflash2},
+        {{.label           = "tensor parallel, two ranks, DFlash2, eager",
+          .devices         = {0, 1},
+          .cuda_graph      = false,
+          .backend         = ninfer::SpeculativeBackend::DFlash2,
+          .tensor_parallel = true,
+          .agree_tokens    = 8},
+         &dflash2},
+        {{.label              = "tensor parallel, two ranks, DFlash2, n-gram copies, uneven split",
+          .devices            = {0, 1},
+          .backend            = ninfer::SpeculativeBackend::DFlash2,
+          .tensor_parallel    = true,
+          .tensor_split       = {0.55, 0.45},
+          .agree_tokens       = 8,
+          .ngram_draft_tokens = 15},
+         &dflash2_ngram},
         {{.label        = "three stages, vision overlay, uneven layers",
           .devices      = {0, 0, 0},
           .stage_layers = {20, 20, 24},

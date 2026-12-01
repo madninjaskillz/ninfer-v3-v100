@@ -98,4 +98,17 @@ Per token column, with T passes:
 - **T unset or 1.** Greedy text is byte-identical to the stock build: four prompts, 200 tokens each.
 - **T = 3 with an all-zero adapter.** The same tensors and config with zero data make every pass reproduce pass 0. Top-4 logprobs match the stock build to BF16 rounding: the same top tokens, with differences ≤ 0.13 on tail tokens. This checks the virtual-layer caches, the run order, the entry/mixer/CD ops and the LoRA routes end to end.
 - **Layer-40 MLP vs Hugging Face BF16.** On real prefill requests (T = 38 and 51) ninfer's MLP output matches the HF BF16 weights applied to ninfer's own input at cos 0.993-0.999 after the fix (cos ~0 before it).
-- **v3.1 at T = 2.** The three detail probes (a train time, a capital, a pet's name) are answered correctly. Bench numbers are in the change history.
+- **v3.1 at T = 2.** The three detail probes (a train time, a capital, a pet's name) are answered correctly.
+
+## Bench (2026-12-01, V100 32 GB, one request, greedy)
+
+Ten self-written Python tasks with unit tests, thinking on, 4,096-token cap. The base is the same stock NVFP4 file with no speculative decoding.
+
+| Run | Card | Decode tok/s | Pass | Mean tokens | Wall |
+|---|---|---|---|---|---|
+| Base (no spec) | A | 33.2 | 9/10 | 1,797 | 544 s |
+| T = 2 | B | 21.6 | 9/10 | 1,425 | 661 s |
+| T = 3 | A | 19.4 | 9/10 | 1,684 | 869 s |
+| Base + DFlash2 (reference) | B | 52.5 | 8/10 | 1,979 | 226 s |
+
+Each run failed a different task. Every run except the DFlash2 one hit the token cap on one task; the DFlash2 run hit it on two. Ten tasks are too few to show a quality difference. T = 2 used about 20% fewer tokens than the base, but at 65% of the decode speed its wall time was longer.

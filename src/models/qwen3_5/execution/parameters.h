@@ -20,6 +20,7 @@ namespace ninfer::models::qwen3_5::execution {
 
 struct LoraParameters; // execution/lora.h
 struct SteeringParameters; // execution/steering.h
+struct LoopParameters;     // execution/loop.h
 
 using LinearParameters = ops::SingleProjectionWeight;
 
@@ -214,6 +215,8 @@ public:
     std::shared_ptr<const LoraParameters> lora;
     // The loaded control vectors, or null: a pass then launches no steering at all.
     std::shared_ptr<const SteeringParameters> steering;
+    // The looped-Qwen3.8 adapter (NINFER_LOOP_T > 1), or null.
+    std::shared_ptr<const LoopParameters> loop;
 };
 
 } // namespace ninfer::models::qwen3_5::execution

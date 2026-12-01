@@ -6,6 +6,11 @@
 #include "models/qwen3_5/execution/linear.h"
 #include "models/qwen3_5/execution/ffn.h"
 #include "models/qwen3_5/execution/lora.h"
+#include "models/qwen3_5/execution/loop.h"
+#include "ninfer/ops/looped.h"
+#include "ninfer/ops/causal_conv1d_silu.h"
+#include "ninfer/ops/gdn_gating.h"
+#include "ninfer/ops/linear.h"
 #include "models/qwen3_5/execution/steering.h"
 #include "models/qwen3_5/execution/mtp.h"
 #include "models/qwen3_5/execution/numeric_tripwire.h"
@@ -54,6 +59,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cmath>
 #include <cstdint>
@@ -973,6 +979,11 @@ void TextContext::mtp_propose_batch(const Tensor& hidden, Tensor& logits, Tensor
 }
 
 const LoraBlock* TextContext::lora_block() const {
+    // A looped model's adapter applies to every column of every pass (execution/loop.h).
+    if (parameters_.loop != nullptr) {
+        if (parameters_.loop->lora == nullptr || !scout_layers_.empty()) { return nullptr; }
+        return &parameters_.loop->lora->layers.at(lora_layer_);
+    }
     // The scout's int4 layers rank prompt tokens for lossy prefill only; they run unadapted.
     // A device selection (a decode round's ingress) is not visible here: any() is then true and
     // each site applies when some loaded adapter adapts it (LoraSite::applies).
@@ -981,6 +992,13 @@ const LoraBlock* TextContext::lora_block() const {
 }
 
 ops::LoraColumns TextContext::lora_columns(std::int32_t columns) const {
+    if (parameters_.loop != nullptr) {
+        ops::LoraColumns all;
+        all.rows    = 1;
+        all.width   = columns;
+        all.slot[0] = 0;
+        return all;
+    }
     ops::LoraColumns out = lora_;
     if (out.rows <= 0 || columns % out.rows != 0) {
         throw std::logic_error("the LoRA selection does not match the pass's columns");
@@ -1145,6 +1163,54 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     Tensor beta        = control.beta;
     const InputBasis projection_basis = gdn_norm_control(x, w.input_norm, config.rms_norm_eps, p,
                                                          h, g, beta, work_, ctx_.execution_view());
+    // A looped adapter's GDN LoRA (execution/loop.h) reads the primal normalized input and adds
+    // into the raw q/k/v projection and the raw a/b controls, so that route projects unfused.
+    const LoraBlock* gdn_lora = lora_block();
+    const ops::LoraColumns gdn_lora_columns =
+        gdn_lora != nullptr ? lora_columns(T) : ops::LoraColumns{};
+    const bool adapted_input = gdn_lora != nullptr && gdn_lora->gdn_input.applies(gdn_lora_columns);
+    Tensor primal_h, raw_a, raw_b;
+    if (adapted_input) {
+        if (&config != &config_) {
+            throw std::logic_error("looped GDN adapters are not available with tensor parallelism");
+        }
+        const auto heads = dimension(config.gdn->linear_num_value_heads);
+        if (projection_basis == InputBasis::Primal) {
+            primal_h = h;
+        } else {
+            primal_h = work_.alloc(DType::BF16, {dimension(config.hidden_size), T});
+            ops::rmsnorm(x, w.input_norm, config.rms_norm_eps, true, primal_h, s);
+        }
+        raw_a = work_.alloc(DType::BF16, {heads, T});
+        raw_b = work_.alloc(DType::BF16, {heads, T});
+        const auto bf16_linear = [&](const Weight& weight, Tensor& out) {
+            if (weight.qtype != QType::BF16 || weight.k != dimension(config.hidden_size) ||
+                weight.n != out.ne[0]) {
+                throw std::logic_error("a looped GDN layer needs BF16 a/b control weights");
+            }
+            ops::looped_linear_bf16(primal_h.data, weight.payload, out.data, weight.k, weight.n, T, s);
+        };
+        if (const auto* pair = std::get_if<ops::PairedProjectionWeights>(&p.control)) {
+            bf16_linear(pair->first, raw_a);
+            bf16_linear(pair->second, raw_b);
+        } else {
+            Tensor ab = work_.alloc(DType::BF16, {2 * heads, T});
+            bf16_linear(std::get<LinearParameters>(p.control).weight, ab);
+            const std::size_t row = static_cast<std::size_t>(heads) * sizeof(std::uint16_t);
+            CUDA_CHECK(cudaMemcpy2DAsync(raw_a.data, row, ab.data, 2 * row, row,
+                                         static_cast<std::size_t>(T), cudaMemcpyDeviceToDevice, s));
+            CUDA_CHECK(cudaMemcpy2DAsync(raw_b.data, row, static_cast<const char*>(ab.data) + row,
+                                         2 * row, row, static_cast<std::size_t>(T),
+                                         cudaMemcpyDeviceToDevice, s));
+        }
+    }
+    // Adds the input LoRA into qkv (BF16 [conv channels, T]) and the raw controls, then derives
+    // g and beta from the adapted controls.
+    const auto adapt_input = [&](Tensor& qkv) {
+        std::array<Tensor, 3> outputs{qkv, raw_a, raw_b};
+        apply_lora_site(gdn_lora->gdn_input, primal_h, outputs, gdn_lora_columns, work_, s);
+        ops::gdn_gating(raw_a, raw_b, p.a_log, p.dt_bias, g, beta, s);
+    };
     if (&config != &config_) {
         const auto heads       = static_cast<std::size_t>(config.gdn->linear_num_value_heads);
         const auto all_heads   = static_cast<std::size_t>(config_.gdn->linear_num_value_heads);
@@ -1166,7 +1232,39 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     Tensor qc = projection.query;
     Tensor kc = projection.key;
     Tensor vc = projection.value;
-    if (ph == Phase::Verify) {
+    if (ph == Phase::Verify && adapted_input) {
+        if (active_sequence_batch_ == 0 || active_linear_state_source_slots_ == nullptr ||
+            active_linear_state_destination_slots_ == nullptr) {
+            throw std::logic_error("Verify GDN requires an explicit sequence batch and state slots");
+        }
+        if (gdn_state_action_ == GdnStateAction::RecordForReplay) {
+            throw std::logic_error("a looped model cannot record GDN replay (speculative rounds)");
+        }
+        const std::int32_t width    = active_sequence_width_;
+        const auto channels         = static_cast<std::int32_t>(config.gdn->conv_channels());
+        Tensor qkv                  = work_.alloc(DType::BF16, {channels, T});
+        Tensor z_flat               = z.view({dimension(config.gdn->value_width()), T});
+        gdn_projection(h, p, qkv, z_flat, work_, s, projection_basis, false);
+        adapt_input(qkv);
+        const GdnStateRef gdn_pool = gdn_state(static_cast<std::uint32_t>(gidx));
+        Tensor conv_states         = gdn_pool.pool->layer_view(gdn_pool.local).conv;
+        const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
+        Tensor conv_out = work_.alloc(DType::BF16, {channels, width, active_sequence_batch_});
+        ops::causal_conv1d_silu_snapshot(qkv.view({channels, width, active_sequence_batch_}),
+                                         p.convolution, conv_states, valid,
+                                         *active_linear_state_source_slots_,
+                                         *active_linear_state_destination_slots_, conv_out, s);
+        const std::size_t key_rows   = config.gdn->key_width() * sizeof(std::uint16_t);
+        const std::size_t value_rows = config.gdn->value_width() * sizeof(std::uint16_t);
+        const std::size_t pitch      = static_cast<std::size_t>(channels) * sizeof(std::uint16_t);
+        const auto* source           = static_cast<const char*>(conv_out.data);
+        CUDA_CHECK(cudaMemcpy2DAsync(qc.data, key_rows, source, pitch, key_rows,
+                                     static_cast<std::size_t>(T), cudaMemcpyDeviceToDevice, s));
+        CUDA_CHECK(cudaMemcpy2DAsync(kc.data, key_rows, source + key_rows, pitch, key_rows,
+                                     static_cast<std::size_t>(T), cudaMemcpyDeviceToDevice, s));
+        CUDA_CHECK(cudaMemcpy2DAsync(vc.data, value_rows, source + 2 * key_rows, pitch, value_rows,
+                                     static_cast<std::size_t>(T), cudaMemcpyDeviceToDevice, s));
+    } else if (ph == Phase::Verify) {
         if (active_sequence_batch_ == 0 || active_linear_state_source_slots_ == nullptr) {
             throw std::logic_error(
                 "Verify GDN requires an explicit sequence batch and state slots");
@@ -1210,6 +1308,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
         Tensor qkv    = workspace::gdn_prefill_conv(work_, config, T);
         Tensor z_flat = z.view({dimension(config.gdn->value_width()), T});
         gdn_projection(h, p, qkv, z_flat, work_, s, projection_basis, ph == Phase::Prefill);
+        if (adapted_input) { adapt_input(qkv); }
         const GdnStateRef gdn_pool = gdn_state(static_cast<std::uint32_t>(gidx));
         Tensor conv_state_in       = gdn_pool.pool->conv_slot(gdn_pool.local, linear_state_source_slot_);
         Tensor conv_state_out =
@@ -1326,14 +1425,21 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                     .view({dimension(config.gdn->linear_value_head_dim),
                            dimension(config.gdn->linear_num_value_heads), T});
     Tensor normalized = on.view({dimension(config.gdn->value_width()), T});
+    const auto adapt_output = [&] {
+        if (gdn_lora == nullptr || !gdn_lora->gdn_output.applies(gdn_lora_columns)) { return; }
+        std::array<Tensor, 1> residual{x};
+        apply_lora_site(gdn_lora->gdn_output, normalized, residual, gdn_lora_columns, work_, s);
+    };
     if (rotated(p.output.hadamard_signs)) {
         ops::gated_rmsnorm_hadamard(o, p.norm, z, config.rms_norm_eps, p.output.hadamard_signs,
                                     normalized, s);
         project_residual(normalized, p.output, x, InputBasis::Rotated, ph == Phase::Prefill);
+        adapt_output();
         return;
     }
     ops::gated_rmsnorm(o, p.norm, z, config.rms_norm_eps, on, ctx_.execution_view());
     project_residual(normalized, p.output, x, InputBasis::Primal, ph == Phase::Prefill);
+    adapt_output();
 }
 
 ops::SparseMoeHints TextContext::next_projection_hints(int layer) const {
@@ -1427,7 +1533,7 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
     if (!scout_layers_.empty() && (ph != Phase::Prefill || run_end > scout_layers_.size())) {
         throw std::logic_error("the scout's int4 layer parameters reached a non-scout pass");
     }
-    for (std::uint32_t layer = run_begin; layer < run_end; ++layer) {
+    const auto run_layer = [&](std::uint32_t layer) {
         const auto& block  = scout_layers_.empty() ? parameters_.text.layers[layer]
                                                    : scout_layers_[layer];
         const bool full    = config_.layer_types[layer] == MixerKind::FullAttention;
@@ -1482,7 +1588,42 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
                                      (prefill ? " prefill" : " verify") +
                                      " columns=" + std::to_string(x.ne[1]) + ": " + error.what());
         }
+    };
+    const LoopParameters* loop = parameters_.loop.get();
+    if (loop == nullptr || !scout_layers_.empty()) {
+        for (std::uint32_t layer = run_begin; layer < run_end; ++layer) { run_layer(layer); }
+        return;
     }
+    // The looped order (execution/loop.h): prelude, pass 0, the extra passes over the virtual
+    // layers, LoopCD, coda.
+    const LoopConfig& lc = loop->config;
+    if (stage != 0 || run_begin != 0 || run_end != end || parameters_.steering != nullptr) {
+        throw std::logic_error("a looped model runs whole passes on one GPU, unsteered");
+    }
+    const std::int32_t T    = x.ne[1];
+    const std::int32_t H    = loop->hidden;
+    const cudaStream_t s    = ctx_.stream;
+    auto loop_scope         = work_.scope();
+    Tensor anchor           = work_.alloc(DType::BF16, {H, T});
+    Tensor previous         = work_.alloc(DType::BF16, {H, T});
+    Tensor first_pass       = loop->ref_first ? work_.alloc(DType::BF16, {H, T}) : Tensor{};
+    for (std::uint32_t layer = 0; layer < lc.core_start; ++layer) { run_layer(layer); }
+    CUDA_CHECK(cudaMemcpyAsync(anchor.data, x.data, x.bytes(), cudaMemcpyDeviceToDevice, s));
+    for (std::uint32_t layer = lc.core_start; layer < lc.core_end; ++layer) { run_layer(layer); }
+    if (loop->ref_first) {
+        CUDA_CHECK(cudaMemcpyAsync(first_pass.data, x.data, x.bytes(), cudaMemcpyDeviceToDevice, s));
+    }
+    for (std::uint32_t pass = 1; pass < lc.passes; ++pass) {
+        CUDA_CHECK(cudaMemcpyAsync(previous.data, x.data, x.bytes(), cudaMemcpyDeviceToDevice, s));
+        loop_entry(*loop, pass, anchor, previous, x, work_, s);
+        for (std::uint32_t step = 0; step < lc.core_layers(); ++step) {
+            loop_mix(*loop, pass, step, x, previous, work_, s);
+            run_layer(lc.virtual_layer(pass, step));
+        }
+    }
+    // x is m_{T-1}; `previous` still holds m_{T-2}.
+    loop_cd(*loop, x, loop->ref_first ? first_pass : previous, s);
+    for (std::uint32_t layer = lc.core_end; layer < lc.base_layers; ++layer) { run_layer(layer); }
 }
 
 namespace {

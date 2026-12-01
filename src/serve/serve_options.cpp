@@ -501,6 +501,10 @@ std::string serve_usage_text(const char* argv0) {
            "unchanged. Needs --spec (not Qwen3.8-Flash-Next, which drafts with its full head)\n"
            "       --no-prefix-reuse disables cross-request history; request pause/replay "
            "resources remain available\n"
+           "       --loop-t N --loop-adapter FILE [--loop-omega F] [--loop-cd-ref prev|first] runs the "
+           "looped-Qwen3.8 gated-workspace adapter (dense Qwen3.8-27B, one GPU): N passes over "
+           "layers 24..39 (1 = the base model), LoopCD-Hidden with omega (default 0.15 when N >= 3). "
+           "N > 1 turns off prefix reuse and needs no --spec / --ngram-draft-tokens\n"
            "       --context-store DIR keeps retained sessions on disk so a restart or crash does "
            "not lose the context cache; it needs a nonzero Host context budget (Qwen3.8-Flash-Next: "
            "or an NVMe tier). "
@@ -1295,6 +1299,18 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
             }
         } else if (arg == "--no-prefix-reuse") {
             options.allow_prefix_reuse = false;
+        } else if (arg == "--loop-t" || arg == "--loop-adapter" || arg == "--loop-omega" ||
+                   arg == "--loop-cd-ref") {
+            // The looped-Qwen3.8 adapter (docs/looped-qwen38.md) reads these at model load.
+            const std::string flag(arg);
+            const char* value = require_value(flag.c_str());
+            const char* name  = flag == "--loop-t"         ? "NINFER_LOOP_T"
+                                : flag == "--loop-adapter" ? "NINFER_LOOP_ADAPTER"
+                                : flag == "--loop-omega"   ? "NINFER_LOOP_OMEGA"
+                                                           : "NINFER_LOOP_CD_REF";
+            if (::setenv(name, value, 1) != 0) {
+                throw std::invalid_argument(flag + ": could not set " + name);
+            }
         } else if (arg == "--no-exit-on-engine-failure") {
             options.exit_on_engine_failure = false;
         } else if (arg == "--lm-head-draft") {
@@ -1514,6 +1530,18 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
         options.context_cache.host_capacity_bytes.has_value()) {
         throw std::invalid_argument(
             "--auto-host-cache sizes --host-context-mib; do not set it as well");
+    }
+    if (const char* loop_t = std::getenv("NINFER_LOOP_T");
+        loop_t != nullptr && std::string_view(loop_t) != "" && std::string_view(loop_t) != "1") {
+        // A looped model (T > 1) runs without cross-request prefix reuse: a resumed prefix gave
+        // wrong logits with the loop adapter loaded (docs/looped-qwen38.md, "Limits"), and its
+        // passes have no speculative decoding yet.
+        if (options.speculative.backend != SpeculativeBackend::None ||
+            options.speculative.ngram_draft_tokens != 0) {
+            throw std::invalid_argument("a looped model (--loop-t > 1) runs without --spec and "
+                                        "--ngram-draft-tokens");
+        }
+        options.allow_prefix_reuse = false;
     }
     // History reads and writes follow --no-prefix-reuse; request pause/replay keeps the Host and
     // Device capacities, so they stay configurable either way.

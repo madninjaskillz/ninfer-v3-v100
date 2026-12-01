@@ -505,6 +505,14 @@ TextWeights bind_text(Bindings& b, const TextConfig& config, const LoadOptions& 
     out.final_norm  = b.direct("text/final_norm", {config.hidden_size});
     out.layers.reserve(config.num_hidden_layers);
     for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+        // A looped model's virtual layers bind their source layer's weights, not new ones.
+        if (config.loop && i >= config.loop->base_layers) {
+            if (options.tensor_parallel || !out.stages.single_stage()) {
+                throw artifact::ArtifactError("a looped model runs on one GPU");
+            }
+            out.layers.push_back(out.layers[config.loop->source_layer(i)]);
+            continue;
+        }
         const std::string prefix = "text/layers/" + std::to_string(i) + "/";
         if (options.tensor_parallel) {
             out.layers.push_back(bind_block_shares(b, config, prefix, config.layer_types[i],

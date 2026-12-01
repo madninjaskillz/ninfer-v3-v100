@@ -28,6 +28,10 @@
 #include <string>
 #include <vector>
 
+namespace ninfer::models::qwen3_5 {
+struct LoraAdapter; // load/lora.h
+}
+
 namespace ninfer::models::qwen3_5::execution {
 
 inline constexpr std::size_t kMaxLoraAdapters = static_cast<std::size_t>(ops::kLoraMaxAdapters);
@@ -54,6 +58,11 @@ struct LoraBlock {
     LoraSite attention_output;
     LoraSite ffn_input;
     LoraSite ffn_output;
+    // Gated DeltaNet sites, filled only by a looped-Qwen3.8 adapter (execution/loop.h):
+    //   GDN input   x = the primal normalized mixer input   A = [qkv; a; b]   B: qkv, a, b planes
+    //   GDN output  x = the gated, normalized GDN output    A = out           B: the residual stream
+    LoraSite gdn_input;
+    LoraSite gdn_output;
 };
 
 struct LoraAdapterInfo {
@@ -78,6 +87,10 @@ struct LoraParameters {
 // std::invalid_argument for an invalid adapter, more than eight, or a duplicate or empty name.
 [[nodiscard]] std::shared_ptr<const LoraParameters>
 load_lora_parameters(const std::vector<LoraSource>& sources, const Parameters& parameters);
+
+// Packs already-loaded adapters (one slot each, in order) for the model's layers.
+[[nodiscard]] std::shared_ptr<const LoraParameters>
+pack_lora_parameters(const std::vector<LoraAdapter>& adapters, const Parameters& parameters);
 
 // The selection of a decode or verify round whose rows' slots are the device I32 [B] tensor `rows`
 // (the round frame's ingress `lora`, one slot or -1 per batch row): the kernels read it when they

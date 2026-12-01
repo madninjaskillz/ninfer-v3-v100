@@ -25,8 +25,11 @@
 
 namespace ninfer::models::qwen3_5 {
 
-enum class LoraModule : std::uint8_t { Query, Key, Value, Output, Gate, Up, Down };
-inline constexpr std::size_t kLoraModuleCount = 7;
+// The Gdn* modules (in_proj_qkv, in_proj_a, in_proj_b, out_proj of a linear_attn block) come only
+// from a looped-Qwen3.8 adapter (execution/loop.h); a PEFT checkpoint never fills them.
+enum class LoraModule : std::uint8_t { Query, Key, Value, Output, Gate, Up, Down, GdnQkv, GdnA, GdnB, GdnOut };
+inline constexpr std::size_t kLoraModuleCount = 11;
+inline constexpr std::size_t kPeftLoraModuleCount = 7;
 
 // PEFT's module name of `module` ("q_proj", ...).
 [[nodiscard]] const char* lora_module_name(LoraModule module) noexcept;

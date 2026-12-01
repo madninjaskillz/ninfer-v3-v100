@@ -104,11 +104,15 @@ std::shared_ptr<const LoraParameters> load_lora_parameters(const std::vector<Lor
 
     std::vector<LoraAdapter> adapters;
     adapters.reserve(sources.size());
+    for (const LoraSource& source : sources) { adapters.push_back(load_lora_adapter(source, text)); }
+    return pack_lora_parameters(adapters, parameters);
+}
+
+std::shared_ptr<const LoraParameters> pack_lora_parameters(const std::vector<LoraAdapter>& adapters,
+                                                           const Parameters& parameters) {
+    const TextConfig& text = parameters.model.config().text;
     std::int32_t rank = 0;
-    for (const LoraSource& source : sources) {
-        adapters.push_back(load_lora_adapter(source, text));
-        rank = std::max(rank, (adapters.back().rank + 7) / 8 * 8);
-    }
+    for (const LoraAdapter& adapter : adapters) { rank = std::max(rank, (adapter.rank + 7) / 8 * 8); }
     const auto R = static_cast<std::size_t>(rank);
 
     auto out  = std::make_shared<LoraParameters>();
@@ -130,6 +134,7 @@ std::shared_ptr<const LoraParameters> load_lora_parameters(const std::vector<Lor
         const BlockParameters& block = parameters.text.layers[layer];
         LoraBlock& site              = out->layers[layer];
         const auto* attention_parameters = std::get_if<AttentionParameters>(&block.mixer);
+        const auto* gdn_parameters       = std::get_if<GdnParameters>(&block.mixer);
         const auto* dense                = std::get_if<DenseParameters>(&block.ffn);
         if (dense == nullptr) { throw std::logic_error("LoRA on a MoE layer"); }
 
@@ -152,11 +157,22 @@ std::shared_ptr<const LoraParameters> load_lora_parameters(const std::vector<Lor
             site.attention_output.output_count = 1;
             site.attention_output.outputs[0]   = {.rank_offset = 0, .rank_count = rank};
         }
+        if (gdn_parameters != nullptr) {
+            site.gdn_input.down.rank    = static_cast<std::int32_t>(3 * R);
+            site.gdn_input.output_count = 3; // qkv, a, b
+            site.gdn_input.outputs[0]   = {.rank_offset = 0, .rank_count = rank};
+            site.gdn_input.outputs[1]   = {.rank_offset = rank, .rank_count = rank};
+            site.gdn_input.outputs[2]   = {.rank_offset = 2 * rank, .rank_count = rank};
+            site.gdn_output.down.rank    = rank;
+            site.gdn_output.output_count = 1;
+            site.gdn_output.outputs[0]   = {.rank_offset = 0, .rank_count = rank};
+        }
 
         // The basis each site's input arrives in (the base projection's Use).
         const std::vector<float> ffn_in_signs  = host_signs(dense->gate_up.hadamard_signs);
         const std::vector<float> ffn_out_signs = host_signs(dense->down.hadamard_signs);
-        std::vector<float> attention_in_signs, attention_out_signs;
+        std::vector<float> attention_in_signs, attention_out_signs, gdn_out_signs;
+        if (gdn_parameters != nullptr) { gdn_out_signs = host_signs(gdn_parameters->output.hadamard_signs); }
         if (attention_parameters != nullptr) {
             attention_in_signs  = host_signs(projection_signs(attention_parameters->projection));
             attention_out_signs = host_signs(attention_parameters->output.hadamard_signs);
@@ -223,6 +239,18 @@ std::shared_ptr<const LoraParameters> load_lora_parameters(const std::vector<Lor
             if (const auto& d = modules[LoraModule::Down]) {
                 stacked(site.ffn_output, {LoraModule::Down}, d->in, ffn_out_signs);
                 up(site.ffn_output, 0, d->b, d->out, d->rank);
+            }
+            if (gdn_parameters != nullptr) {
+                // The input site reads the primal normalized input (TextContext::gdn_mix).
+                stacked(site.gdn_input, {LoraModule::GdnQkv, LoraModule::GdnA, LoraModule::GdnB},
+                        static_cast<std::int32_t>(text.hidden_size), {});
+                if (const auto& m = modules[LoraModule::GdnQkv]) { up(site.gdn_input, 0, m->b, m->out, m->rank); }
+                if (const auto& m = modules[LoraModule::GdnA]) { up(site.gdn_input, 1, m->b, m->out, m->rank); }
+                if (const auto& m = modules[LoraModule::GdnB]) { up(site.gdn_input, 2, m->b, m->out, m->rank); }
+                if (const auto& o = modules[LoraModule::GdnOut]) {
+                    stacked(site.gdn_output, {LoraModule::GdnOut}, o->in, gdn_out_signs);
+                    up(site.gdn_output, 0, o->b, o->out, o->rank);
+                }
             }
         }
     }

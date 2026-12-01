@@ -70,6 +70,27 @@ struct MoeConfig {
     std::uint32_t shared_expert_intermediate_size = 0;
 };
 
+// Looped depth (docs/looped-qwen38.md): the core layers [core_start, core_end) run `passes` times
+// through a gated workspace adapter. Every extra pass is a set of virtual layers appended after the
+// artifact's own `base_layers`: they share the source layer's weights, and own their KV cache or
+// recurrent state like any other layer. Set from NINFER_LOOP_T / NINFER_LOOP_ADAPTER.
+struct LoopConfig {
+    std::uint32_t base_layers = 0;
+    std::uint32_t passes      = 1;
+    std::uint32_t core_start  = 0;
+    std::uint32_t core_end    = 0;
+
+    [[nodiscard]] std::uint32_t core_layers() const noexcept { return core_end - core_start; }
+    // The virtual layer of core step `step` in pass `pass` (1 <= pass < passes).
+    [[nodiscard]] std::uint32_t virtual_layer(std::uint32_t pass, std::uint32_t step) const noexcept {
+        return base_layers + (pass - 1) * core_layers() + step;
+    }
+    // The artifact layer whose weights `layer` uses.
+    [[nodiscard]] std::uint32_t source_layer(std::uint32_t layer) const noexcept {
+        return layer < base_layers ? layer : core_start + (layer - base_layers) % core_layers();
+    }
+};
+
 struct TextConfig {
     Architecture architecture             = Architecture::Qwen3_5;
     std::uint32_t hidden_size             = 0;
@@ -86,6 +107,7 @@ struct TextConfig {
     std::optional<RopeConfig> rope_parameters;
     std::optional<GdnConfig> gdn;
     std::variant<DenseConfig, MoeConfig> ffn;
+    std::optional<LoopConfig> loop;
 };
 
 struct VisionConfig {

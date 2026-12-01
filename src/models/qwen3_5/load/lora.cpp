@@ -297,7 +297,7 @@ ParsedName parse_name(const std::string& name, const AdapterError& error) {
     } else if (!take("mlp.")) {
         refuse("adapts no supported module");
     }
-    static constexpr std::array<std::pair<std::string_view, LoraModule>, kLoraModuleCount> modules{{
+    static constexpr std::array<std::pair<std::string_view, LoraModule>, kPeftLoraModuleCount> modules{{
         {"q_proj", LoraModule::Query},
         {"k_proj", LoraModule::Key},
         {"v_proj", LoraModule::Value},
@@ -342,6 +342,7 @@ std::pair<std::uint64_t, std::uint64_t> module_shape(LoraModule module, const Te
     case LoraModule::Gate:
     case LoraModule::Up: return {ffn, hidden};
     case LoraModule::Down: return {hidden, ffn};
+    default: break;
     }
     return {0, 0};
 }
@@ -357,6 +358,10 @@ const char* lora_module_name(LoraModule module) noexcept {
     case LoraModule::Gate: return "gate_proj";
     case LoraModule::Up: return "up_proj";
     case LoraModule::Down: return "down_proj";
+    case LoraModule::GdnQkv: return "in_proj_qkv";
+    case LoraModule::GdnA: return "in_proj_a";
+    case LoraModule::GdnB: return "in_proj_b";
+    case LoraModule::GdnOut: return "out_proj";
     }
     return "?";
 }

@@ -16,6 +16,7 @@
 #include "ninfer/ops/attention_key_mass.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/execution/workspace.h"
+#include "models/qwen3_5/execution/loop.h"
 #include "core/device.h"
 #include "ops/kv_cache/d256_profile.h"
 #include "ninfer/ops/gated_delta_net.h"
@@ -484,7 +485,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     };
     // LoRA adapters (Parameters::lora): each site's Op scratch, taken while its projection's
     // outputs are alive and after the projection's own workspace is released.
-    const execution::LoraParameters* lora = parameters.lora.get();
+    const execution::LoraParameters* lora =
+        parameters.loop != nullptr ? parameters.loop->lora.get() : parameters.lora.get();
     const auto lora_scratch = [&](WorkspaceLayoutBuilder& layout, std::int32_t sections,
                                   std::uint64_t k, std::int32_t last) {
         if (lora == nullptr) { return; }
@@ -501,6 +503,14 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         // sm_70): size their projections for the policy they run with, or a chunk of 65-128
         // columns would plan no route scratch and every such call would fall back.
         const bool prefill = phase == TextPhase::Prefill;
+        // A looped pass keeps its anchor and previous-pass planes beside every layer, and runs
+        // the workspace entry and mixers between layers.
+        if (parameters.loop != nullptr && layers.data() == parameters.text.layers.data()) {
+            for (int plane = 0; plane < execution::kLoopHiddenPlanes; ++plane) {
+                matrix(layout, DType::BF16, dimension(config.hidden_size), last);
+            }
+            scratch(layout, execution::loop_scratch_bytes(*parameters.loop, last));
+        }
         for (const auto& block : layers) {
             {
                 auto stage = layout.scope();
@@ -548,6 +558,22 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                         dimension(config.gdn->linear_num_value_heads),
                                         dimension(config.hidden_size), first, last));
                     (void)workspace::gdn_projection(layout, config, last);
+                    if (parameters.loop != nullptr) {
+                        // TextContext::gdn_mix's adapted route: the primal input, raw a/b,
+                        // the unfused projection and its convolution.
+                        const auto heads = dimension(config.gdn->linear_num_value_heads);
+                        const auto channels = static_cast<std::int32_t>(config.gdn->conv_channels());
+                        matrix(layout, DType::BF16, dimension(config.hidden_size), last);
+                        matrix(layout, DType::BF16, heads, last);
+                        matrix(layout, DType::BF16, heads, last);
+                        matrix(layout, DType::BF16, 2 * heads, last);
+                        matrix(layout, DType::BF16, channels, last);
+                        matrix(layout, DType::BF16, channels, last);
+                        scratch(layout, execution::gdn_projection_workspace_bytes(gdn, first, last,
+                                                                                  prefill));
+                        lora_scratch(layout, 3, config.hidden_size, last);
+                        lora_scratch(layout, 1, config.gdn->value_width(), last);
+                    }
                     if (path == GdnWorkspacePath::Snapshot) {
                         scratch(layout, execution::gdn_snapshot_workspace_bytes(
                                             gdn, *config.gdn, batch_size, min_width, max_width));

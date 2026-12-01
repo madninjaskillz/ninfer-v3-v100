@@ -2,6 +2,7 @@
 #include "models/qwen3_5/execution/rotation.h"
 #include "models/qwen3_5/execution/lora.h"
 #include "models/qwen3_5/execution/steering.h"
+#include "models/qwen3_5/execution/loop.h"
 
 #include "core/weight_view.h"
 
@@ -533,7 +534,14 @@ Parameters::Parameters(const Model& source) : model(source) {
         text.stage_begin.push_back(w.text.stages.stage_begin(stage));
     }
     text.layers.reserve(w.text.layers.size());
+    const auto& loop_config = model.config().text.loop;
     for (std::size_t i = 0; i < w.text.layers.size(); ++i) {
+        // A looped model's virtual layers share their source layer's prepared parameters.
+        if (loop_config && i >= loop_config->base_layers) {
+            text.layers.push_back(
+                text.layers[loop_config->source_layer(static_cast<std::uint32_t>(i))]);
+            continue;
+        }
         text.layers.push_back(with_context("text/layers/" + std::to_string(i),
                                            [&] { return prepare.block(w.text.layers[i]); }));
         text.layers.back().rank = w.text.stages.placement(static_cast<std::uint32_t>(i)).stage;
@@ -574,11 +582,15 @@ Parameters::Parameters(const Model& source) : model(source) {
             throw std::logic_error("the model's own layer parameters hold the scout's int4 policy");
         }
     }
+    loop = load_loop_parameters(*this);
 }
 
 Parameters::Parameters(const Model& source, const std::vector<LoraSource>& loras,
                        const std::vector<GraftSource>& control_vectors)
     : Parameters(source) {
+    if (loop != nullptr && !loras.empty()) {
+        throw std::invalid_argument("LoRA adapters cannot be combined with a looped model");
+    }
     lora = load_lora_parameters(loras, *this);
     if (control_vectors.empty()) { return; }
     const TextConfig& config = source.config().text;

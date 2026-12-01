@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -338,6 +340,52 @@ std::uint64_t VisionConfig::merger_width() const {
                                  hidden_size, "merger width");
 }
 
+namespace {
+
+// NINFER_LOOP_T > 1 with NINFER_LOOP_ADAPTER (a looped-Qwen3.8 ckpt_*.safetensors whose sibling
+// .json holds loop_config) appends (T - 1) * (core_end - core_start) virtual layers.
+void apply_loop(TextConfig& text) {
+    const char* passes_env = std::getenv("NINFER_LOOP_T");
+    if (passes_env == nullptr || passes_env[0] == '\0') { return; }
+    const long passes = std::strtol(passes_env, nullptr, 10);
+    if (passes < 1 || passes > 8) { throw ArtifactError("NINFER_LOOP_T must be in [1, 8]"); }
+    if (passes == 1) { return; }
+    const char* adapter = std::getenv("NINFER_LOOP_ADAPTER");
+    if (adapter == nullptr || adapter[0] == '\0') {
+        throw ArtifactError("NINFER_LOOP_T > 1 needs NINFER_LOOP_ADAPTER");
+    }
+    std::filesystem::path meta_path(adapter);
+    meta_path.replace_extension(".json");
+    std::ifstream in(meta_path);
+    if (!in) { throw ArtifactError("cannot read the loop adapter's " + meta_path.string()); }
+    const Json meta = Json::parse(in);
+    const Json& lc  = meta.contains("loop_config") ? meta.at("loop_config") : meta;
+    if (lc.value("mode", std::string("gated_workspace")) != "gated_workspace") {
+        throw ArtifactError("only the gated_workspace loop mode is supported");
+    }
+    LoopConfig loop;
+    loop.base_layers = text.num_hidden_layers;
+    loop.passes      = static_cast<std::uint32_t>(passes);
+    loop.core_start  = lc.value("core_start", 24U);
+    loop.core_end    = lc.value("core_end", 40U);
+    if (loop.core_start >= loop.core_end || loop.core_end > text.num_hidden_layers) {
+        throw ArtifactError("loop core range is outside the model");
+    }
+    for (std::uint32_t pass = 1; pass < loop.passes; ++pass) {
+        for (std::uint32_t step = 0; step < loop.core_layers(); ++step) {
+            const MixerKind kind = text.layer_types[loop.core_start + step];
+            text.layer_types.push_back(kind);
+            text.compact_layer_indices.push_back(kind == MixerKind::FullAttention
+                                                     ? text.full_attention_layers++
+                                                     : text.linear_attention_layers++);
+            ++text.num_hidden_layers;
+        }
+    }
+    text.loop = loop;
+}
+
+} // namespace
+
 Config parse_config(const artifact::Directory& directory, const LoadOptions& options) {
     try {
         if (options.purpose != EnginePurpose::Generation &&
@@ -359,6 +407,7 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         Config out;
         out.mtp  = options.speculative == SpeculativeBackend::Mtp;
         out.text = text(directory.component("text").config, out.mtp);
+        apply_loop(out.text);
         if (options.vision) { out.vision = vision(companion(directory, "vision").config); }
         if (out.mtp) {
             const auto& config = companion(directory, "mtp").config;

@@ -19,6 +19,14 @@ void looped_project(const float* x, const float* w, float* out, std::int32_t k, 
 void looped_linear_bf16(const void* x, const void* w, void* out, std::int32_t k, std::int32_t n,
                         std::int32_t t, cudaStream_t stream);
 
+// Causal width-four convolution + SiLU of x (BF16 [C,W,B]) from the windows conv_states[slots[b]]
+// (BF16 [C,3,S], device I32 slots [B]) into out (BF16 [C,W,B]), without writing any state. valid
+// (device I32 [B], may be null) zeroes each row's tail. A speculative verify that records for
+// replay (the adapted GDN input) runs its convolution with this.
+void looped_conv1d_silu_slots(const void* x, const void* weight, const void* conv_states,
+                              const std::int32_t* slots, const std::int32_t* valid, void* out,
+                              std::int32_t c, std::int32_t w, std::int32_t b, cudaStream_t stream);
+
 // The workspace entry's inputs for anchor a and state s (BF16 [H, T]):
 //   ns = rmsnorm(s) * norm_s, na = rmsnorm(a) * norm_a           (eps 1e-5, plain weight)
 //   cat = [ns; na]                                                FP32 [2H, T]

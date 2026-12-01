@@ -231,6 +231,40 @@ void require(bool condition, const char* message) {
     if (!condition) { throw std::invalid_argument(message); }
 }
 
+
+// Width-four causal convolution + SiLU for B rows of W columns, each row starting from the window in
+// conv_states[initial_slots[b]] ([C,3,S], oldest first). The state pool is only read. Columns at
+// or past valid_columns[b] are zero. The accumulation order matches the snapshot kernels.
+__global__ void conv_slots_kernel(const __nv_bfloat16* x, const __nv_bfloat16* weight,
+                                  const __nv_bfloat16* conv_states, const std::int32_t* slots,
+                                  const std::int32_t* valid, __nv_bfloat16* out, std::int32_t c_n,
+                                  std::int32_t w_n, std::int32_t b_n) {
+    const std::int64_t c = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
+    const std::int64_t C = c_n;
+    if (c >= C) { return; }
+    const float w0 = __bfloat162float(weight[c]), w1 = __bfloat162float(weight[C + c]);
+    const float w2 = __bfloat162float(weight[2 * C + c]), w3 = __bfloat162float(weight[3 * C + c]);
+    for (std::int32_t b = 0; b < b_n; ++b) {
+        const __nv_bfloat16* init = conv_states + static_cast<std::int64_t>(slots[b]) * 3 * C;
+        __nv_bfloat16 h0 = init[c], h1 = init[C + c], h2 = init[2 * C + c];
+        const std::int32_t live = valid != nullptr ? valid[b] : w_n;
+        for (std::int32_t w = 0; w < w_n; ++w) {
+            const std::int64_t at = (static_cast<std::int64_t>(b) * w_n + w) * C + c;
+            if (w >= live) { out[at] = __float2bfloat16(0.0F); continue; }
+            const __nv_bfloat16 x0 = x[at];
+            float acc = 0.0F;
+            acc += w0 * __bfloat162float(h0);
+            acc += w1 * __bfloat162float(h1);
+            acc += w2 * __bfloat162float(h2);
+            acc += w3 * __bfloat162float(x0);
+            out[at] = __float2bfloat16_rn(acc / (1.0F + expf(-acc)));
+            h0 = h1;
+            h1 = h2;
+            h2 = x0;
+        }
+    }
+}
+
 } // namespace
 
 void looped_project(const float* x, const float* w, float* out, std::int32_t k, std::int32_t n,
@@ -297,6 +331,17 @@ void looped_cd(const void* m, const void* ref, float omega, bool rms_match, void
     cd_kernel<<<t, kBlock, 0, stream>>>(static_cast<const __nv_bfloat16*>(m),
                                         static_cast<const __nv_bfloat16*>(ref), omega, rms_match,
                                         static_cast<__nv_bfloat16*>(out), h);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void looped_conv1d_silu_slots(const void* x, const void* weight, const void* conv_states,
+                              const std::int32_t* slots, const std::int32_t* valid, void* out,
+                              std::int32_t c, std::int32_t w, std::int32_t b, cudaStream_t stream) {
+    require(c > 0 && w > 0 && b > 0, "looped_conv1d_silu_slots: empty shape");
+    conv_slots_kernel<<<(c + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x), static_cast<const __nv_bfloat16*>(weight),
+        static_cast<const __nv_bfloat16*>(conv_states), slots, valid,
+        static_cast<__nv_bfloat16*>(out), c, w, b);
     CUDA_CHECK(cudaGetLastError());
 }
 

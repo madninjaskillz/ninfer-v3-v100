@@ -167,6 +167,17 @@ private:
     T previous_;
 };
 
+
+// NINFER_MTP_PRE_NORM=1 (--mtp-pre-norm): the MTP head reads the last layer's output before the
+// final norm (the looped-Qwen3.8 calibrated head, model-mtp.safetensors, was trained on it); the
+// output head still reads the normed hidden.
+bool mtp_pre_norm() {
+    static const bool on = [] {
+        const char* v = std::getenv("NINFER_MTP_PRE_NORM");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
 } // namespace
 
 void DFlashFeatureSink::begin(const Tensor& value) {
@@ -836,10 +847,16 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, const Tensor& cache_p
         embed_tokens(ids, *embed_, x, stream);
         NullTap tap;
         run_layers(x, Phase::Verify, tap);
-        ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, true, hidden, stream);
-        project_head(hidden, *lm_head_, &parameters_.text.output_head_shares, logits);
+        Tensor normed = hidden;
+        if (mtp_pre_norm()) {
+            normed = work_.alloc(DType::BF16, {dimension(config_.hidden_size), batch});
+            CUDA_CHECK(cudaMemcpyAsync(hidden.data, x.data, x.bytes(), cudaMemcpyDeviceToDevice,
+                                       stream));
+        }
+        ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, true, normed, stream);
+        project_head(normed, *lm_head_, &parameters_.text.output_head_shares, logits);
         if (tripwire_ != nullptr) {
-            tripwire_->probe(hidden, tripwire_site(TripwireProbe::FinalHidden), stream);
+            tripwire_->probe(normed, tripwire_site(TripwireProbe::FinalHidden), stream);
             tripwire_->probe(logits, tripwire_site(TripwireProbe::FinalLogits), stream);
         }
     }
@@ -900,10 +917,16 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
         Tensor flat_hidden = hidden.view({dimension(config_.hidden_size), columns});
         Tensor flat_logits = logits.view({dimension(config_.vocab_size), columns});
         Tensor flat_tokens = target_tokens.view({columns});
-        ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, true, flat_hidden, stream);
-        project_head(flat_hidden, *lm_head_, &parameters_.text.output_head_shares, flat_logits);
+        Tensor flat_normed = flat_hidden;
+        if (mtp_pre_norm()) {
+            flat_normed = work_.alloc(DType::BF16, {dimension(config_.hidden_size), columns});
+            CUDA_CHECK(cudaMemcpyAsync(flat_hidden.data, x.data, x.bytes(),
+                                       cudaMemcpyDeviceToDevice, stream));
+        }
+        ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, true, flat_normed, stream);
+        project_head(flat_normed, *lm_head_, &parameters_.text.output_head_shares, flat_logits);
         if (tripwire_ != nullptr) {
-            tripwire_->probe(flat_hidden, tripwire_site(TripwireProbe::FinalHidden), stream);
+            tripwire_->probe(flat_normed, tripwire_site(TripwireProbe::FinalHidden), stream);
             tripwire_->probe(flat_logits, tripwire_site(TripwireProbe::FinalLogits), stream);
         }
         ops::argmax(flat_logits, flat_tokens,
@@ -1234,11 +1257,9 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     Tensor vc = projection.value;
     if (ph == Phase::Verify && adapted_input) {
         if (active_sequence_batch_ == 0 || active_linear_state_source_slots_ == nullptr ||
-            active_linear_state_destination_slots_ == nullptr) {
+            (gdn_state_action_ != GdnStateAction::RecordForReplay &&
+             active_linear_state_destination_slots_ == nullptr)) {
             throw std::logic_error("Verify GDN requires an explicit sequence batch and state slots");
-        }
-        if (gdn_state_action_ == GdnStateAction::RecordForReplay) {
-            throw std::logic_error("a looped model cannot record GDN replay (speculative rounds)");
         }
         const std::int32_t width    = active_sequence_width_;
         const auto channels         = static_cast<std::int32_t>(config.gdn->conv_channels());
@@ -1250,10 +1271,29 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
         Tensor conv_states         = gdn_pool.pool->layer_view(gdn_pool.local).conv;
         const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
         Tensor conv_out = work_.alloc(DType::BF16, {channels, width, active_sequence_batch_});
-        ops::causal_conv1d_silu_snapshot(qkv.view({channels, width, active_sequence_batch_}),
-                                         p.convolution, conv_states, valid,
-                                         *active_linear_state_source_slots_,
-                                         *active_linear_state_destination_slots_, conv_out, s);
+        if (gdn_state_action_ == GdnStateAction::RecordForReplay) {
+            // A speculative verify: the record keeps every adapted input column (the newest
+            // history column per position, as gdn_input_proj_conv_record writes it) and the state
+            // pool stays as it is; the commit replays the accepted prefix.
+            if (replay_records_ == nullptr) {
+                throw std::logic_error("Replay-record GDN has no record storage");
+            }
+            GdnReplayRecordLayer records =
+                replay_layer(static_cast<std::uint32_t>(gidx), active_sequence_batch_);
+            CUDA_CHECK(cudaMemcpyAsync(records.conv.data, qkv.data,
+                                       static_cast<std::size_t>(channels) * T * sizeof(std::uint16_t),
+                                       cudaMemcpyDeviceToDevice, s));
+            ops::looped_conv1d_silu_slots(
+                qkv.data, p.convolution.data, conv_states.data,
+                static_cast<const std::int32_t*>(active_linear_state_source_slots_->data),
+                valid.data != nullptr ? static_cast<const std::int32_t*>(valid.data) : nullptr,
+                conv_out.data, channels, width, active_sequence_batch_, s);
+        } else {
+            ops::causal_conv1d_silu_snapshot(qkv.view({channels, width, active_sequence_batch_}),
+                                             p.convolution, conv_states, valid,
+                                             *active_linear_state_source_slots_,
+                                             *active_linear_state_destination_slots_, conv_out, s);
+        }
         const std::size_t key_rows   = config.gdn->key_width() * sizeof(std::uint16_t);
         const std::size_t value_rows = config.gdn->value_width() * sizeof(std::uint16_t);
         const std::size_t pitch      = static_cast<std::size_t>(channels) * sizeof(std::uint16_t);
@@ -2332,10 +2372,19 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             Tensor xf = prefill_hidden_.data != nullptr
                             ? matrix_window(prefill_hidden_, len)
                             : work_.alloc(DType::BF16, {dimension(config_.hidden_size), len});
-            ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, true, xf, s);
+            Tensor last_normed;
+            if (mtp_pre_norm()) {
+                // xf feeds the MTP head only; the output head reads the normed last column.
+                CUDA_CHECK(cudaMemcpyAsync(xf.data, x.data, x.bytes(), cudaMemcpyDeviceToDevice, s));
+                last_normed = work_.alloc(DType::BF16, {dimension(config_.hidden_size), 1});
+                ops::rmsnorm(x.slice(1, len - 1, 1), *final_norm_, config_.rms_norm_eps, true,
+                             last_normed, s);
+            } else {
+                ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, true, xf, s);
+            }
 
             if (is_last) {
-                Tensor last_xf = xf.slice(1, len - 1, 1);
+                Tensor last_xf = mtp_pre_norm() ? last_normed : xf.slice(1, len - 1, 1);
                 Tensor logits  = matrix_window(io_.logits, 1);
                 project(last_xf, *lm_head_, logits, work_, s);
                 // Set io_.pos to the bonus token's absolute position (base + T) before picking so

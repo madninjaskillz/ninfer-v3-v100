@@ -504,7 +504,8 @@ std::string serve_usage_text(const char* argv0) {
            "       --loop-t N --loop-adapter FILE [--loop-omega F] [--loop-cd-ref prev|first] runs the "
            "looped-Qwen3.8 gated-workspace adapter (dense Qwen3.8-27B, one GPU): N passes over "
            "layers 24..39 (1 = the base model), LoopCD-Hidden with omega (default 0.15 when N >= 3). "
-           "N > 1 turns off prefix reuse and needs no --spec / --ngram-draft-tokens\n"
+           "N > 1 turns off prefix reuse; --spec mtp is its only drafter. --mtp-pre-norm feeds the MTP "
+           "head the hidden before the final norm (for the looped-Qwen3.8 calibrated head)\n"
            "       --context-store DIR keeps retained sessions on disk so a restart or crash does "
            "not lose the context cache; it needs a nonzero Host context budget (Qwen3.8-Flash-Next: "
            "or an NVMe tier). "
@@ -1299,6 +1300,12 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
             }
         } else if (arg == "--no-prefix-reuse") {
             options.allow_prefix_reuse = false;
+        } else if (arg == "--mtp-pre-norm") {
+            // The MTP head reads the last layer's output before the final norm (a head calibrated
+            // that way, such as the looped-Qwen3.8 model-mtp.safetensors).
+            if (::setenv("NINFER_MTP_PRE_NORM", "1", 1) != 0) {
+                throw std::invalid_argument("--mtp-pre-norm: could not set NINFER_MTP_PRE_NORM");
+            }
         } else if (arg == "--loop-t" || arg == "--loop-adapter" || arg == "--loop-omega" ||
                    arg == "--loop-cd-ref") {
             // The looped-Qwen3.8 adapter (docs/looped-qwen38.md) reads these at model load.
@@ -1533,13 +1540,13 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
     }
     if (const char* loop_t = std::getenv("NINFER_LOOP_T");
         loop_t != nullptr && std::string_view(loop_t) != "" && std::string_view(loop_t) != "1") {
-        // A looped model (T > 1) runs without cross-request prefix reuse: a resumed prefix gave
-        // wrong logits with the loop adapter loaded (docs/looped-qwen38.md, "Limits"), and its
-        // passes have no speculative decoding yet.
-        if (options.speculative.backend != SpeculativeBackend::None ||
+        // A looped model (T > 1) runs without cross-request prefix reuse (docs/looped-qwen38.md,
+        // "Limits"). Its passes verify MTP drafts; the other drafters are not wired to them.
+        if ((options.speculative.backend != SpeculativeBackend::None &&
+             options.speculative.backend != SpeculativeBackend::Mtp) ||
             options.speculative.ngram_draft_tokens != 0) {
-            throw std::invalid_argument("a looped model (--loop-t > 1) runs without --spec and "
-                                        "--ngram-draft-tokens");
+            throw std::invalid_argument("a looped model (--loop-t > 1) supports only --spec mtp "
+                                        "(no --ngram-draft-tokens)");
         }
         options.allow_prefix_reuse = false;
     }

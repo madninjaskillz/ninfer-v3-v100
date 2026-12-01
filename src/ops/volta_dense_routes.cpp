@@ -61,7 +61,19 @@ std::size_t floor256(std::size_t bytes) { return std::max<std::size_t>(bytes, 25
 void nvfp4_linear(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena* workspace,
                   cudaStream_t stream) {
     const std::int32_t total_t = x.ne[1];
-    if (workspace != nullptr && total_t > kNvfp4VoltaQpnMaxTokens &&
+    if (is_prepacked(w)) {
+        // The wide-T Volta-mma GEMM reads the portable layout only; a weight permuted at load
+        // (QuantLayout::VoltaQpnPrepacked, every resident NVFP4 matrix) takes CUTLASS, whose
+        // dequantizer reads the QPN order, when the workspace holds its FP16 copy, else QPN in
+        // 32-column chunks below.
+        if (workspace != nullptr && total_t > kNvfp4VoltaQpnMaxTokens) {
+            const std::size_t need = nvfp4_cutlass_sm70_workspace_bytes(w.n, w.k, total_t);
+            if (workspace->capacity() - workspace->used() >= need) {
+                nvfp4_cutlass_sm70_launch(x, w, out, *workspace, stream);
+                return;
+            }
+        }
+    } else if (workspace != nullptr && total_t > kNvfp4VoltaQpnMaxTokens &&
         nvfp4_volta_mma_supported(w.n, w.k, total_t)) {
         const std::size_t need = nvfp4_volta_mma_workspace_bytes(w.n, w.k, total_t);
         if (need == 0 || workspace->capacity() - workspace->used() >= need) {
